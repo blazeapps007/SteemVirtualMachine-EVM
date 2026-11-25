@@ -65,6 +65,10 @@ type Keeper struct {
 	// BridgeDutyQueue collects (kind, id) of bridge events finalized this
 	// block, drained by the module EndBlocker (see BridgeDutyQueueKey).
 	BridgeDutyQueue collections.KeySet[collections.Pair[int32, uint64]]
+	// BridgeDutyPending holds (dueHeight, kind, id) of finalized events whose
+	// grace period is open; BridgeDutyEligible the validators that owe each one.
+	BridgeDutyPending  collections.KeySet[collections.Triple[uint64, int32, uint64]]
+	BridgeDutyEligible collections.KeySet[collections.Triple[int32, uint64, []byte]]
 
 	NameRegistrationSeq collections.Sequence
 	NameRegistration    collections.Map[uint64, types.NameRegistration]
@@ -164,6 +168,14 @@ func NewKeeper(
 		BridgeDutyQueue: collections.NewKeySet(
 			sb, types.BridgeDutyQueueKey, "bridge_duty_queue",
 			collections.PairKeyCodec(collections.Int32Key, collections.Uint64Key),
+		),
+		BridgeDutyPending: collections.NewKeySet(
+			sb, types.BridgeDutyPendingKey, "bridge_duty_pending",
+			collections.TripleKeyCodec(collections.Uint64Key, collections.Int32Key, collections.Uint64Key),
+		),
+		BridgeDutyEligible: collections.NewKeySet(
+			sb, types.BridgeDutyEligibleKey, "bridge_duty_eligible",
+			collections.TripleKeyCodec(collections.Int32Key, collections.Uint64Key, collections.BytesKey),
 		),
 
 		NameRegistration:    collections.NewMap(sb, types.NameRegistrationKey, "name_registration", collections.Uint64Key, codec.CollValue[types.NameRegistration](cdc)),

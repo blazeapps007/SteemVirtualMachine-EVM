@@ -466,9 +466,8 @@ func comparePayout(p Payout, w types.Withdrawal) (bool, string) {
 }
 
 // alreadyAttested reports whether this validator has already confirmed the
-// transfer's (txid, opIndex) key, or the record is past the point where new
-// attestations are accepted. Keeps rescans (lost state file, retried cycles)
-// idempotent — a duplicate message would disqualify the whole zero-fee tx.
+// transfer's (txid, opIndex) key, or the record no longer needs its
+// attestation. Keeps rescans (lost state file, retried cycles) idempotent.
 func alreadyAttested(ctx context.Context, q types.QueryClient, t Transfer, intent Intent, valoperAddr string) (bool, error) {
 	switch intent {
 	case IntentRegister:
@@ -485,10 +484,32 @@ func alreadyAttested(ctx context.Context, q types.QueryClient, t Transfer, inten
 		if err != nil {
 			return false, ignoreNotFound(err)
 		}
-		if resp.Deposit.Status != types.DepositStatus_DEPOSIT_STATUS_PENDING {
-			return true, nil
-		}
-		return hasConfirmation(resp.Deposit.ValidatorConfirmations, valoperAddr), nil
+		return !depositWantsAttestation(resp.Deposit, t.SteemTimestamp, valoperAddr, time.Now()), nil
+	}
+}
+
+// lateAttestMaxAge bounds how old a transfer may be for its already-resolved
+// deposit to still be attested. It is far longer than the chain's grace period
+// and only keeps a client that starts from an old cursor from attesting the
+// bridge's whole history.
+const lateAttestMaxAge = 24 * time.Hour
+
+// depositWantsAttestation reports whether this validator should attest a deposit
+// the chain already has a record of. One that other validators already confirmed
+// still counts toward this validator's bridge duty for the chain's grace period,
+// so it is attested too, unless the transfer is old.
+func depositWantsAttestation(d types.Deposit, steemTimestamp, valoperAddr string, now time.Time) bool {
+	if hasConfirmation(d.ValidatorConfirmations, valoperAddr) {
+		return false
+	}
+	switch d.Status {
+	case types.DepositStatus_DEPOSIT_STATUS_PENDING:
+		return true
+	case types.DepositStatus_DEPOSIT_STATUS_MINTED, types.DepositStatus_DEPOSIT_STATUS_UNCLAIMABLE:
+		at, err := time.Parse("2006-01-02T15:04:05", steemTimestamp) // Steem block time, UTC
+		return err == nil && now.Sub(at) <= lateAttestMaxAge
+	default:
+		return false
 	}
 }
 

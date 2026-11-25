@@ -85,12 +85,17 @@ var (
 	// used by the ante fee-exemption decorator's DoS cap.
 	FreeDepositCounterKey = collections.NewPrefix("ante/free_deposit_counter/")
 	// BridgeDutyQueueKey holds (kind, id) entries for bridge events that
-	// finalized during the current block. The module EndBlocker drains it and
-	// reports each event's full attester set to the unified slashing engine
-	// once, then clears it — so a validator whose attestation landed in the
-	// same block but after the threshold was crossed is still credited, not
-	// marked a miss. kind: 0 = deposit, 1 = withdrawal.
+	// finalized during the current block. The module EndBlocker drains it into
+	// BridgeDutyPendingKey every block. kind: 0 = deposit, 1 = withdrawal.
 	BridgeDutyQueueKey = collections.NewPrefix("duty/queue/")
+	// BridgeDutyPendingKey holds (dueHeight, kind, id) for finalized events whose
+	// grace period is still open. At dueHeight the EndBlocker reports every
+	// attester recorded by then to the unified slashing engine, once. Not part of
+	// genesis: an export drops the open events, which charges nobody.
+	BridgeDutyPendingKey = collections.NewPrefix("duty/pending/")
+	// BridgeDutyEligibleKey holds (kind, id, validator) — the validators bonded
+	// when the event finalized, i.e. those that owe it. Removed with the report.
+	BridgeDutyEligibleKey = collections.NewPrefix("duty/eligible/")
 )
 
 var (

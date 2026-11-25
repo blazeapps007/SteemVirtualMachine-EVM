@@ -92,6 +92,17 @@ const UpgradeNameV007 = "v0.0.7"
 // and the Plan.Name of the governance MsgSoftwareUpgrade.
 const UpgradeNameV008 = "v0.0.8"
 
+// UpgradeNameV009 makes bridge_grace_blocks effective: a bridge event is scored
+// against the validators that owe it once its grace period has ended, so an
+// attestation made shortly after the 2/3 threshold counts as a hit. Late payout
+// attestations are recorded for the same reason. The handler also ends the
+// temporary slashing relief of governance proposal 1 (oracle RestoreSlashing).
+// No new store keys: the new collections live in the existing bridge store.
+//
+// Same naming contract as UpgradeNameV004: MUST match the Makefile's VERSION
+// and the Plan.Name of the governance MsgSoftwareUpgrade.
+const UpgradeNameV009 = "v0.0.9"
+
 // RegisterUpgradeHandlers wires the v0.0.3 upgrade handler and store loader. On
 // the IN-PLACE upgrade path this: runs module migrations, registers the native
 // SBD coin (bank metadata + ERC20 precompile, via the same registerSBD helper the
@@ -185,6 +196,18 @@ func (app *App) RegisterUpgradeHandlers() {
 		UpgradeNameV008,
 		func(ctx context.Context, _ upgradetypes.Plan, fromVM module.VersionMap) (module.VersionMap, error) {
 			return app.ModuleManager.RunMigrations(ctx, app.Configurator(), fromVM)
+		},
+	)
+
+	// v0.0.9: bridge-duty grace period (see UpgradeNameV009). No new store keys.
+	app.UpgradeKeeper.SetUpgradeHandler(
+		UpgradeNameV009,
+		func(ctx context.Context, _ upgradetypes.Plan, fromVM module.VersionMap) (module.VersionMap, error) {
+			vm, err := app.ModuleManager.RunMigrations(ctx, app.Configurator(), fromVM)
+			if err != nil {
+				return vm, err
+			}
+			return vm, app.OracleKeeper.RestoreSlashing(ctx)
 		},
 	)
 

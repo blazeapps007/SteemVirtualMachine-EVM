@@ -184,9 +184,9 @@ func (k msgServer) AttestDeposit(ctx context.Context, msg *types.MsgAttestDeposi
 			return nil, err
 		}
 		// A finalized deposit is a bridge-duty opportunity. Queue it for the
-		// EndBlocker to report, so every validator that attested this same
-		// block — including ones whose attestation lands after this crossing
-		// one — is credited, not just the set present at this instant.
+		// EndBlocker, which reports it when its grace period ends — so a
+		// validator whose attestation lands after this crossing one is
+		// credited too; see FlushBridgeDuty.
 		if err := k.enqueueBridgeDuty(ctx, bridgeDutyKindDeposit, deposit.Id); err != nil {
 			return nil, err
 		}

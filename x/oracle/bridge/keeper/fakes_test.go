@@ -98,9 +98,17 @@ func (fakeDistrKeeper) FundCommunityPool(_ context.Context, _ sdk.Coins, _ sdk.A
 // finalization, so tests can assert the unified-slashing reporting fires.
 type fakeOracleKeeper struct {
 	reported [][][]byte
+	eligible [][][]byte
+	grace    uint64
+	bonded   [][]byte
 }
 
-func (f *fakeOracleKeeper) RecordBridgeEvent(_ context.Context, attesters [][]byte) error {
+func (f *fakeOracleKeeper) BridgeGraceBlocks(context.Context) (uint64, error) { return f.grace, nil }
+
+func (f *fakeOracleKeeper) BondedValidators(context.Context) ([][]byte, error) { return f.bonded, nil }
+
+func (f *fakeOracleKeeper) RecordBridgeEvent(_ context.Context, eligible, attesters [][]byte) error {
+	f.eligible = append(f.eligible, eligible)
 	cp := make([][]byte, len(attesters))
 	for i, a := range attesters {
 		b := make([]byte, len(a))

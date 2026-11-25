@@ -43,7 +43,7 @@ func DefaultConfig() Config {
 		SteemRPCURL:      "",
 		SteemSymbol:      "STEEM",
 		KeyName:          "",
-		PollInterval:     time.Minute,
+		PollInterval:     15 * time.Second,
 		MaxBlocksPerPoll: 100,
 		StartBlock:       0,
 	}

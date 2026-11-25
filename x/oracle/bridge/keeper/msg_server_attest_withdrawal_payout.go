@@ -49,8 +49,13 @@ func (k msgServer) AttestWithdrawalPayout(ctx context.Context, msg *types.MsgAtt
 		return nil, err
 	}
 
-	// Already paid out: benign no-op so a late attestation succeeds, not fails.
-	if withdrawal.Status == types.WithdrawalStatus_WITHDRAWAL_STATUS_PROCESSED {
+	// Already paid out: a late attestation of the confirmed payout is still
+	// recorded below, so it counts toward the validator's bridge duty within the
+	// grace period (see FlushBridgeDuty). One naming a different Steem tx is a
+	// benign no-op. Neither can re-process the withdrawal: the flip below requires
+	// REQUESTED.
+	if withdrawal.Status == types.WithdrawalStatus_WITHDRAWAL_STATUS_PROCESSED &&
+		(withdrawal.SteemPayoutTxid != msg.SteemTxid || withdrawal.PayoutOpIndex != msg.OpIndex) {
 		return &types.MsgAttestWithdrawalPayoutResponse{}, nil
 	}
 	// Already auto-refunded (WithdrawalTimeoutBlocks elapsed, see
@@ -154,8 +159,8 @@ func (k msgServer) AttestWithdrawalPayout(ctx context.Context, msg *types.MsgAtt
 			sdk.NewAttribute(types.AttributeKeySteemTxid, msg.SteemTxid),
 		))
 		// A finalized payout is a bridge-duty opportunity. Queue it for the
-		// EndBlocker to report (full same-block attester set); see
-		// enqueueBridgeDuty.
+		// EndBlocker, which reports it when its grace period ends; see
+		// FlushBridgeDuty.
 		if err := k.enqueueBridgeDuty(ctx, bridgeDutyKindWithdrawal, withdrawal.Id); err != nil {
 			return nil, err
 		}

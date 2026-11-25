@@ -134,6 +134,10 @@ From the reference relayer (`oracle/go/relayer/router.go`):
 - Deposits and name registrations: dedup key `(txid, op_index[, validator])`. Query
   `steembridge deposit-by-txid`/`name-registration-by-txid` before submitting — a validator should
   only attest each key once (matches `alreadyAttested` in the reference relayer).
+- **Attest a deposit even if other validators already resolved it** (MINTED or UNCLAIMABLE): from
+  v0.0.9 an attestation made within `bridge_grace_blocks` of finalization counts as a bridge-duty
+  hit. It is fee-exempt and never mints again. Skip it only if this validator already confirmed it,
+  it EXPIRED, or the Steem transfer is more than 24 h old (`depositWantsAttestation`).
 - Withdrawal payouts: chain-side idempotent — no pre-query strictly required, duplicate attestations
   no-op on-chain.
 - Price feed: dedup is inherent to the commit-reveal protocol — one prevote per period per

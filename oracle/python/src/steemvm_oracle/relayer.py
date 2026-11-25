@@ -14,6 +14,7 @@ from __future__ import annotations
 import logging
 import threading
 from dataclasses import dataclass
+from datetime import datetime, timedelta, timezone
 from typing import Optional
 
 from . import _protopath  # noqa: F401
@@ -139,9 +140,8 @@ def _payout_mismatch(rest: RestClient, payout: Payout) -> Optional[str]:
 
 def _already_attested(rest: RestClient, transfer, intent: Intent, valoper_address: str) -> bool:
     """Reports whether this validator has already confirmed the transfer's
-    (txid, op_index) key. Keeps rescans idempotent -- a duplicate message
-    would disqualify the whole zero-fee tx. Mirrors
-    oracle/go/relayer/relayer.go's alreadyAttested."""
+    (txid, op_index) key, or the record no longer needs its attestation. Keeps
+    rescans idempotent. Mirrors oracle/go/relayer/relayer.go's alreadyAttested."""
     if intent == Intent.REGISTER:
         reg = query_name_registration_by_txid(rest, transfer.txid, transfer.op_index)
         if reg is None:
@@ -153,9 +153,31 @@ def _already_attested(rest: RestClient, transfer, intent: Intent, valoper_addres
     dep = query_deposit_by_txid(rest, transfer.txid, transfer.op_index)
     if dep is None:
         return False
-    if dep.get("status") != "DEPOSIT_STATUS_PENDING":
+    return not deposit_wants_attestation(dep, transfer.steem_timestamp, valoper_address, datetime.now(timezone.utc))
+
+
+# How old a transfer may be for its already-resolved deposit to still be
+# attested. Mirrors oracle/go/relayer/relayer.go's lateAttestMaxAge.
+LATE_ATTEST_MAX_AGE = timedelta(hours=24)
+
+
+def deposit_wants_attestation(dep: dict, steem_timestamp: str, valoper_address: str, now: datetime) -> bool:
+    """Whether this validator should attest a deposit the chain already has a
+    record of. One that other validators already confirmed still counts toward
+    this validator's bridge duty for the chain's grace period. Mirrors
+    oracle/go/relayer/relayer.go's depositWantsAttestation."""
+    if _has_confirmation(dep.get("validator_confirmations", []), valoper_address):
+        return False
+    status = dep.get("status")
+    if status == "DEPOSIT_STATUS_PENDING":
         return True
-    return _has_confirmation(dep.get("validator_confirmations", []), valoper_address)
+    if status not in ("DEPOSIT_STATUS_MINTED", "DEPOSIT_STATUS_UNCLAIMABLE"):
+        return False
+    try:
+        at = datetime.strptime(steem_timestamp, "%Y-%m-%dT%H:%M:%S").replace(tzinfo=timezone.utc)  # Steem block time
+    except ValueError:
+        return False
+    return now - at <= LATE_ATTEST_MAX_AGE
 
 
 # --------------------------------------------------------------------------

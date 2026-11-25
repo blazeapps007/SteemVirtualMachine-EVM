@@ -51,7 +51,7 @@ export function loadConfig(env: NodeJS.ProcessEnv = process.env): Config {
   // (envOr can't tell "unset" from "set empty", so check presence directly).
   const sbdSymbol = env.ORACLE_SBD_SYMBOL === undefined ? "SBD" : env.ORACLE_SBD_SYMBOL.trim();
 
-  const pollIntervalMs = envDurationMs(env, "ORACLE_POLL_INTERVAL", 60_000);
+  const pollIntervalMs = envDurationMs(env, "ORACLE_POLL_INTERVAL", 15_000);
   const maxBlocksPerPoll = envUint(env, "ORACLE_MAX_BLOCKS", 100);
 
   const rawStart = (env.ORACLE_START_BLOCK || "").trim().toLowerCase();

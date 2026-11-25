@@ -53,7 +53,7 @@ class Config:
     steem_symbol: str = "STEEM"
     # Overridden to "SBD" by main.py's default; empty here disables SBD extraction.
     sbd_symbol: str = ""
-    poll_interval_seconds: float = 60.0
+    poll_interval_seconds: float = 15.0
     max_blocks_per_poll: int = 100
     # 0 defers to the chain's relayer_start_block param, falling back to
     # Steem's current last-irreversible block. Ignored once a cursor exists.

@@ -61,10 +61,14 @@ type DistrKeeper interface {
 // injected. A nil OracleKeeper leaves the bridge fully functional standalone
 // (no participation is reported), so the keeper tests still work.
 type OracleKeeper interface {
-	// RecordBridgeEvent reports a finalized bridge event's attesters (by
-	// validator operator address bytes) so the parent engine can accrue the
+	// RecordBridgeEvent reports which of the eligible validators attested a
+	// bridge event (operator address bytes) so the parent engine can accrue the
 	// bridge duty of its unified slashing counter.
-	RecordBridgeEvent(ctx context.Context, attesters [][]byte) error
+	RecordBridgeEvent(ctx context.Context, eligible, attesters [][]byte) error
+	// BridgeGraceBlocks is how long after finalization an attestation still counts.
+	BridgeGraceBlocks(ctx context.Context) (uint64, error)
+	// BondedValidators returns the bonded set's operator addresses (bytes).
+	BondedValidators(ctx context.Context) ([][]byte, error)
 }
 
 // ParamSubspace defines the expected Subspace interface for parameters.

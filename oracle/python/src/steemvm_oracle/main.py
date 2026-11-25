@@ -9,7 +9,7 @@ Configuration is entirely from environment variables (see ``oracle/.env.example`
     ORACLE_PRIVATE_KEY    validator key as hex (0x... eth_secp256k1)  --+ one of these
     ORACLE_MNEMONIC       validator key as a BIP39 mnemonic            --+ is required
     ORACLE_STATE_DIR      dir for the scan-cursor / price-feeder state files  (default /oracle-data)
-    ORACLE_POLL_INTERVAL  Steem poll cadence                    (default 1m)
+    ORACLE_POLL_INTERVAL  Steem poll cadence                    (default 15s)
     ORACLE_MAX_BLOCKS     max Steem blocks scanned per cycle     (default 100)
     ORACLE_START_BLOCK    fresh-scan start: a block number, or "latest" to start
                            at Steem's current tip (new validators skip all history)

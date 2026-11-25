@@ -121,18 +121,37 @@ async function payoutMismatch(restUrl: string, p: Payout): Promise<string | unde
   }
 }
 
+/** How old a transfer may be for its already-resolved deposit to still be
+ * attested. Mirrors oracle/go/relayer/relayer.go's lateAttestMaxAge. */
+const LATE_ATTEST_MAX_AGE_MS = 24 * 60 * 60 * 1000;
+
+interface DepositRecord {
+  status: string;
+  validator_confirmations: { validator_address: string }[];
+}
+
+/** Whether this validator should attest a deposit the chain already has a
+ * record of. One that other validators already confirmed still counts toward
+ * this validator's bridge duty for the chain's grace period. Mirrors
+ * oracle/go/relayer/relayer.go's depositWantsAttestation. */
+export function depositWantsAttestation(d: DepositRecord, steemTimestamp: string, valoperAddr: string, nowMs: number): boolean {
+  if (d.validator_confirmations.some((c) => c.validator_address === valoperAddr)) return false;
+  if (d.status === "DEPOSIT_STATUS_PENDING") return true;
+  if (d.status !== "DEPOSIT_STATUS_MINTED" && d.status !== "DEPOSIT_STATUS_UNCLAIMABLE") return false;
+  const at = Date.parse(`${steemTimestamp}Z`); // Steem block time, UTC
+  return !Number.isNaN(at) && nowMs - at <= LATE_ATTEST_MAX_AGE_MS;
+}
+
 async function depositAlreadyAttested(
   restUrl: string,
   txid: string,
   opIndex: number,
+  steemTimestamp: string,
   valoperAddr: string,
 ): Promise<boolean> {
   try {
-    const resp = await getJson<{
-      deposit: { status: string; validator_confirmations: { validator_address: string }[] };
-    }>(restUrl, `/steemvm/steembridge/v1/deposit_by_txid/${encodeURIComponent(txid)}/${opIndex}`);
-    if (resp.deposit.status !== "DEPOSIT_STATUS_PENDING") return true;
-    return resp.deposit.validator_confirmations.some((c) => c.validator_address === valoperAddr);
+    const resp = await getJson<{ deposit: DepositRecord }>(restUrl, `/steemvm/steembridge/v1/deposit_by_txid/${encodeURIComponent(txid)}/${opIndex}`);
+    return !depositWantsAttestation(resp.deposit, steemTimestamp, valoperAddr, Date.now());
   } catch (err) {
     if ((err as any).notFound) return false;
     throw err;
@@ -402,7 +421,7 @@ async function runCycle(
       const attested =
         intent === Intent.Register
           ? await nameRegistrationAlreadyAttested(cfg.nodeRestUrl, transfer.txid, transfer.opIndex, valoperAddr)
-          : await depositAlreadyAttested(cfg.nodeRestUrl, transfer.txid, transfer.opIndex, valoperAddr);
+          : await depositAlreadyAttested(cfg.nodeRestUrl, transfer.txid, transfer.opIndex, transfer.steemTimestamp, valoperAddr);
       if (attested) continue;
 
       blockMsgs.push(buildMsg(transfer, intent, signer.address, gateway));
