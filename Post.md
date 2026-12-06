@@ -9,7 +9,9 @@ This release does four things:
 
 Below is everything that changes, how it was tested, and what validators, delegators and users need to do.
 
-*The upgrade height will be set in the governance proposal for v0.0.9.*
+*The upgrade height will be set in governance **proposal #2**, which follows this post.*
+
+**Code:** [`release/v0.0.9`](https://github.com/blazeapps007/SteemVirtualMachine-EVM/tree/release/v0.0.9) · **All changes since v0.0.8:** [compare](https://github.com/blazeapps007/SteemVirtualMachine-EVM/compare/release/v0.0.8...release/v0.0.9)
 
 ---
 
@@ -19,7 +21,8 @@ Below is everything that changes, how it was tested, and what validators, delega
 |---|---|
 | **Version** | v0.0.9 |
 | **Upgrade type** | In place, with Cosmovisor. No resync, no new genesis |
-| **Upgrade height** | Set in the governance proposal |
+| **Upgrade height** | Set in governance proposal #2 |
+| **Node image** | [`steemblazer/steemvmd:v0.0.9`](https://hub.docker.com/r/steemblazer/steemvmd/tags) |
 | **cosmos/evm** | v0.7.3 → **v0.7.5** |
 | **EVM hardfork** | **Osaka** |
 | **Bridge duty grace period** | 100 blocks (about 10 minutes) |
@@ -36,8 +39,8 @@ SteemVM's EVM comes from **cosmos/evm**. Mainnet runs v0.7.3, released on 3 Sept
 
 | Release | Date | Security advisories fixed |
 |---|---|---:|
-| v0.7.4 | 2 November 2026 | 6 |
-| v0.7.5 | 20 November 2026 | 25 |
+| [v0.7.4](https://github.com/cosmos/evm/releases/tag/v0.7.4) | 2 November 2026 | 6 |
+| [v0.7.5](https://github.com/cosmos/evm/releases/tag/v0.7.5) | 20 November 2026 | 25 |
 
 The fixes cover the mempool, transaction checks, precompiles, EIP-712 signing, EVM state handling and the JSON-RPC server. Several of them could crash a node or stall the chain on a crafted transaction. What changes for SteemVM:
 
@@ -75,6 +78,8 @@ Every validator's oracle watches Steem and attests to bridge events: deposits, w
 
 Users don't see any difference: deposits and withdrawals are confirmed exactly as before. The difference is in how fairly validators are scored.
 
+Code: [`x/oracle/bridge/keeper/oracle_report.go`](https://github.com/blazeapps007/SteemVirtualMachine-EVM/blob/a05d07b540039edc6c6e96c39d74f0791c807a28/x/oracle/bridge/keeper/oracle_report.go)
+
 ---
 
 ## 3. Proposal 1's slashing relief ends
@@ -88,7 +93,7 @@ Governance **proposal 1** eased oracle slashing for a while: a longer window and
 
 - **Counts restart from zero.** The miss counts collected so far are cleared at the upgrade, because they were collected without the new grace period. No validator is judged under the stricter values for misses from before the upgrade.
 - **Governance stays in charge.** If governance changes either value before the upgrade, the upgrade leaves both alone.
-- **The result is published in the upgrade block** as one `oracle_slashing_restore` event, so anyone can check it.
+- **The result is published in the upgrade block** as one `oracle_slashing_restore` event, so anyone can check it. Code: [`x/oracle/keeper/restore_slashing.go`](https://github.com/blazeapps007/SteemVirtualMachine-EVM/blob/a05d07b540039edc6c6e96c39d74f0791c807a28/x/oracle/keeper/restore_slashing.go)
 
 **Validators: make sure your oracle is healthy before the upgrade.** `./update.sh` moves it to the v0.0.9 client and checks that it stays up. `./fix-oracle.sh` repairs one that is stuck.
 
@@ -126,7 +131,7 @@ It works **only from EVM address to EVM address**:
 | `0xC8d8c0d8A030419dCfb5b0c6c5F9AE5bBF8E4d61` | STEEM | 49.999 |
 | **Total** | | **158.282 STEEM and 50,415,000 SHERPA** |
 
-SHERPA is the ERC-20 token at `0x6103286f7e807a9E582EDB35c503D0ee7851DE58`. The exact amounts, to 18 decimals, are in [`app/evm_reversal.go`](https://github.com/blazeapps007/SteemVirtualMachine-EVM/blob/release/v0.0.9/app/evm_reversal.go).
+SHERPA is the ERC-20 token at `0x6103286f7e807a9E582EDB35c503D0ee7851DE58`. The exact amounts, to 18 decimals, are in [`app/evm_reversal.go`](https://github.com/blazeapps007/SteemVirtualMachine-EVM/blob/a05d07b540039edc6c6e96c39d74f0791c807a28/app/evm_reversal.go), and the upgrade step that runs it is in [`app/upgrades.go`](https://github.com/blazeapps007/SteemVirtualMachine-EVM/blob/a05d07b540039edc6c6e96c39d74f0791c807a28/app/upgrades.go).
 
 ### The rules it follows
 
@@ -179,11 +184,15 @@ The new `update.sh` was tested on a test network: staging the upgrade early, rec
 
 ### Validators
 
-Once the v0.0.9 images are published, run this in your SteemVM folder **before the upgrade height**:
+The v0.0.9 images are published on Docker Hub. Run this in your SteemVM folder (the repository you installed from) **before the upgrade height**. You can run it now, before the vote ends:
 
 ```sh
-./update.sh
+git fetch origin
+git checkout release/v0.0.9
+./update.sh --stage v0.0.9
 ```
+
+**Switch branches with `git checkout` first.** Don't pass the branch to your current `./update.sh`: the v0.0.8 script is an older design and would reset and re-sync your node.
 
 That's all:
 
@@ -192,11 +201,20 @@ That's all:
 - **It's safe to run again.** If your node stopped at the upgrade height without v0.0.9, running `./update.sh` puts it on v0.0.9 and starts it again.
 - **Resync only if your node is broken:** `./update.sh --resync`. A healthy node never needs it.
 
-Then **vote on the proposal**, and keep your oracle healthy. From v0.0.9, slashing is back to 1% per 1-day window.
+Then **vote on proposal #2**, and keep your oracle healthy. From v0.0.9, slashing is back to 1% per 1-day window.
+
+```sh
+docker exec -it steemvm-node /root/go/bin/steemvmd tx gov vote 2 yes \
+  --from <your-key> --keyring-backend test --home /root/.steemvm \
+  --chain-id SteemVM-Manaslu-81630 --gas auto --gas-adjustment 1.5 \
+  --gas-prices 1000000000asteem -y
+```
+
+The full upgrade guide is section 13 of [`Instructions/README.md`](https://github.com/blazeapps007/SteemVirtualMachine-EVM/blob/release/v0.0.9/Instructions/README.md#13-updating-to-a-new-release).
 
 ### Delegators
 
-Nothing to do with your stake. Please **vote** on the v0.0.9 proposal, or your validator votes for you.
+Nothing to do with your stake. Please **vote** on proposal #2. If you don't, your validator's vote counts for your stake.
 
 ### Users and developers
 
@@ -206,11 +224,15 @@ Nothing to do. Balances, addresses, MetaMask settings and contracts all stay the
 
 ## Links
 
-- Code: [`release/v0.0.9`](https://github.com/blazeapps007/SteemVirtualMachine-EVM/tree/release/v0.0.9)
-- Validator guide: [`Instructions/README.md`](https://github.com/blazeapps007/SteemVirtualMachine-EVM/blob/release/v0.0.9/Instructions/README.md), section 13 covers upgrades
+- Code: [`release/v0.0.9`](https://github.com/blazeapps007/SteemVirtualMachine-EVM/tree/release/v0.0.9), main commit [`a05d07b`](https://github.com/blazeapps007/SteemVirtualMachine-EVM/commit/a05d07b540039edc6c6e96c39d74f0791c807a28)
+- All changes since v0.0.8: [compare `release/v0.0.8...release/v0.0.9`](https://github.com/blazeapps007/SteemVirtualMachine-EVM/compare/release/v0.0.8...release/v0.0.9)
+- Validator guide: [`Instructions/README.md`, section 13](https://github.com/blazeapps007/SteemVirtualMachine-EVM/blob/release/v0.0.9/Instructions/README.md#13-updating-to-a-new-release)
+- Upgrade script: [`update.sh`](https://github.com/blazeapps007/SteemVirtualMachine-EVM/blob/release/v0.0.9/update.sh)
 - Security notes: [`SECURITY.md`](https://github.com/blazeapps007/SteemVirtualMachine-EVM/blob/release/v0.0.9/SECURITY.md)
+- Docker images, all tagged `v0.0.9`: [node](https://hub.docker.com/r/steemblazer/steemvmd/tags), [Go oracle](https://hub.docker.com/r/steemblazer/steemvm-oracle-go/tags), [Python oracle](https://hub.docker.com/r/steemblazer/steemvm-oracle-python/tags), [JS oracle](https://hub.docker.com/r/steemblazer/steemvm-oracle-js/tags)
+- cosmos/evm releases: [v0.7.4](https://github.com/cosmos/evm/releases/tag/v0.7.4), [v0.7.5](https://github.com/cosmos/evm/releases/tag/v0.7.5)
 - Network stats: [SvmApp](https://www.svmapp.com/)
 
 ---
 
-v0.0.9 is SteemVM's first in-place upgrade, and the first time the validators carry out an EVM transaction reversal together, in the open. Thank you to every validator and delegator. Please vote!
+v0.0.9 is SteemVM's first in-place upgrade, and the first time the validators carry out an EVM transaction reversal together, in the open. Thank you to every validator and delegator. Please vote on proposal #2!

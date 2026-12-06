@@ -849,6 +849,17 @@ From the repository root:
 ./update.sh --stage vX.Y.Z        # stage a version before its proposal has passed
 ```
 
+**Coming from v0.0.8:** switch branches with git first, then run the new
+script. v0.0.8's own `update.sh` is an older design: given the new branch, it
+finds no `stage-v0.0.9` service and falls back to resetting and re-syncing the
+node.
+
+```sh
+git fetch origin
+git checkout release/v0.0.9
+./update.sh --stage v0.0.9
+```
+
 Upgrades are cosmovisor upgrades: the node keeps running, keeps its data, and
 switches binaries by itself at the height the governance proposal set. You
 don't reset, re-sync or restart anything. `update.sh` never wipes data unless you
