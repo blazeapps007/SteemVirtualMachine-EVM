@@ -96,8 +96,32 @@ const UpgradeNameV008 = "v0.0.8"
 // against the validators that owe it once its grace period has ended, so an
 // attestation made shortly after the 2/3 threshold counts as a hit. Late payout
 // attestations are recorded for the same reason. The handler also ends the
-// temporary slashing relief of governance proposal 1 (oracle RestoreSlashing).
+// temporary slashing relief of governance proposal 1 (oracle RestoreSlashing), and
+// reverses the controlled-test EVM transfers of STEEM and SHERPA (reverseTestTransfers).
 // No new store keys: the new collections live in the existing bridge store.
+//
+// The binary also moves from cosmos/evm v0.7.3 to v0.7.5, two state-breaking
+// security releases (v0.7.4: 6 advisories, v0.7.5: 25). What changes here:
+//   - a MsgEthereumTx executes only if the EVM ante handler verified it for
+//     the same sender in the same tx, so authz MsgExec, gov proposals or ICA
+//     can no longer run one unchecked. Ethereum txs already go to upstream's
+//     handler (newSteembridgeAnteHandler), whose MonoDecorator records the
+//     verified sender, so app code needs no change;
+//   - PrepareProposal re-runs the full ante chain on every tx (app/evm.go,
+//     app/tx_verifier.go removed): an expired tx can no longer be proposed and
+//     stall finalization;
+//   - the Osaka hardfork is active from this height (DefaultChainConfig sets
+//     OsakaTime 0): per-tx gas cap 2^24 (EIP-7825), CLZ, MODEXP bounds and
+//     repricing, P256VERIFY at 0x100 as go-ethereum's precompile (the old
+//     cosmos/evm p256 precompile is gone; 0x100 stays in
+//     active_static_precompiles and needs no migration). Block max_gas stays
+//     -1: a finite limit would let the EIP-1559 base fee rise above the oracles'
+//     1 gwei price (see EVMGasFloor);
+//   - mempool, ante, precompile, EIP-712, StateDB and JSON-RPC hardening (see
+//     SECURITY.md); custom JS tracers are off unless
+//     json-rpc.enable-custom-js-tracers is set.
+//
+// No store or params migration: everything above takes effect with the binary.
 //
 // Same naming contract as UpgradeNameV004: MUST match the Makefile's VERSION
 // and the Plan.Name of the governance MsgSoftwareUpgrade.
@@ -199,7 +223,8 @@ func (app *App) RegisterUpgradeHandlers() {
 		},
 	)
 
-	// v0.0.9: bridge-duty grace period (see UpgradeNameV009). No new store keys.
+	// v0.0.9: bridge-duty grace period and the controlled-test EVM transaction
+	// reversal (see UpgradeNameV009). No new store keys.
 	app.UpgradeKeeper.SetUpgradeHandler(
 		UpgradeNameV009,
 		func(ctx context.Context, _ upgradetypes.Plan, fromVM module.VersionMap) (module.VersionMap, error) {
@@ -207,7 +232,11 @@ func (app *App) RegisterUpgradeHandlers() {
 			if err != nil {
 				return vm, err
 			}
-			return vm, app.OracleKeeper.RestoreSlashing(ctx)
+			if err := app.OracleKeeper.RestoreSlashing(ctx); err != nil {
+				return vm, err
+			}
+			app.reverseTestTransfers(sdk.UnwrapSDKContext(ctx))
+			return vm, nil
 		},
 	)
 

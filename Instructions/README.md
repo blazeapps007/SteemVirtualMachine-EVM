@@ -815,6 +815,8 @@ certificates with [certbot](https://certbot.eff.org/).
   > which read `http://<ip>:26657/status` across hosts. Either keep `26657`
   > public on the designated seed nodes, or serve it over TLS via `rpc.<domain>`
   > below and point those scripts' `SEED_RPC` at the `https://` URL.
+- **Serve public RPC from a separate full node that holds no account keys**, not
+  from your validator.
 - **Consider dropping the `debug` JSON-RPC namespace for a public endpoint.**
   The container's `docker-entrypoint.sh` starts the node with
   `--json-rpc.api "eth,net,web3,txpool,debug"`; `debug_*` methods (e.g.
@@ -842,24 +844,74 @@ certificates with [certbot](https://certbot.eff.org/).
 From the repository root:
 
 ```sh
-./update.sh                 # pull the current branch
-./update.sh release/vX.Y.Z  # or switch to a new release branch first
+./update.sh                       # pull the current branch, stage what the chain has scheduled
+./update.sh release/vX.Y.Z        # switch to a release branch first
+./update.sh --stage vX.Y.Z        # stage a version before its proposal has passed
 ```
 
-`update.sh` reads the release you check out and does the right thing:
+Upgrades are cosmovisor upgrades: the node keeps running, keeps its data, and
+switches binaries by itself at the height the governance proposal set. You
+don't reset, re-sync or restart anything. `update.sh` never wipes data unless you
+pass `--resync`.
 
-- **A coordinated upgrade is pending** (the release's `docker-compose.yml` has a
-  `stage-vX.Y.Z` service): it stages the new binary into cosmovisor's upgrade
-  slot and moves your oracle to its new image. Nothing restarts; cosmovisor
-  switches binaries by itself at the upgrade height set by the governance
-  proposal. Run it any time before the height.
-- **No upgrade pending**: it resets chain data (keys untouched), refreshes
-  peers, state-syncs and restarts the node and oracle.
-- **The release moves to a new chain**: it hands over to `./reset.sh`.
+What a plain `./update.sh` does:
 
-Releases announce which case applies. Keep `docker-compose.yml`'s image tags
-as shipped: pinning `STEEMVM_IMAGE` or an oracle image in the repo-root `.env`
-overrides every later release (the scripts comment such pins out).
+1. Pulls this checkout (scripts, `docker-compose.yml`, docs).
+2. Asks your node whether an upgrade is scheduled. If one is (say `v0.0.9` at
+   height H), it pulls `steemblazer/steemvmd:v0.0.9`, checks that the binary
+   reports that version, copies it into `cosmovisor/upgrades/v0.0.9/bin`
+   (through a throwaway container, so the running node isn't touched) and
+   checks that it runs in your node's image. It prints how many blocks remain.
+   Run it any time between the proposal passing and the height. Running it
+   again is harmless.
+3. If your node already **halted** at an upgrade height without the binary, it
+   stages the binary, points cosmovisor at it and restarts the node once. The
+   node then carries on from where it stopped. Unjail afterwards if it was
+   jailed.
+4. Moves your oracle (the go, python or js container) to this release's
+   image straight away. The oracle isn't part of consensus, so it doesn't wait
+   for the upgrade height, and each release's oracle works with the chain both
+   before and after the upgrade. It then checks that the oracle stays up for 20
+   seconds. If it doesn't, the script shows the oracle's last log lines (for a
+   bad `oracle/.env`, try `./fix-oracle.sh` for the Steem RPC). It won't start
+   an oracle you stopped yourself, because two oracles must never run at once.
+   If the release's image can't be pulled, it builds the oracle from this
+   checkout.
+5. Refreshes the node image only when that image is a rebuild of the version
+   your node already runs.
+
+`--stage vX.Y.Z` stages a version before its proposal passes, for example as
+soon as a release is announced. cosmovisor only uses it if a plan with exactly
+that name reaches its height.
+
+Don't switch the node container to a newer image yourself before the upgrade
+height. From v0.0.9 the image's entrypoint refuses to run a newer binary early
+and only stages it, but older images would run it and halt ("BINARY UPDATED
+BEFORE TRIGGER"). After the height it doesn't matter, because cosmovisor keeps
+running the upgraded binary.
+
+**`--resync` is only for a broken node:** corrupt data, an AppHash mismatch,
+or too far behind to catch up from peers. A node that was simply stopped,
+even for days, catches up by itself once started. `--resync` asks you to type
+`RESYNC`. It then wipes chain data (keys and config are kept), points
+cosmovisor at the binary the chain runs today, state-syncs from
+`https://rpc.steemvmscan.com`, and unjails if needed. `--reset` is the old name
+for the same thing.
+
+If the release moves the network to a new chain, `update.sh` hands over to
+`./reset.sh`.
+
+Keep `docker-compose.yml`'s image tags as shipped. Pinning `STEEMVM_IMAGE` or
+an oracle image in the repo-root `.env` overrides every later release, so the
+scripts comment such pins out.
+
+**Without Docker** (`./update.sh --bare-metal`, detected automatically when
+cosmovisor or steemvmd runs on the host): the same steps, except that it
+builds the scheduled version from source (the tag `vX.Y.Z`, or the
+`release/vX.Y.Z` branch) into a scratch directory and copies it into
+`$DAEMON_HOME/cosmovisor/upgrades/vX.Y.Z/bin`. The binary you're running is
+never overwritten. Without cosmovisor it builds the binary and tells you what to
+swap at the height.
 
 ## Running without Docker
 
@@ -927,7 +979,9 @@ coordinated height, restarting on its own — no manual timing required.
    restart once. This is a behavioral no-op — `cosmovisor/current` still
    points at `genesis`, so it launches the exact same binary, just supervised
    by cosmovisor now.
-5. **When a future upgrade is coordinated**, build the new binary
+5. **When a future upgrade is coordinated**, run `./update.sh --bare-metal`
+   from the repository root. It reads the scheduled plan from your node,
+   builds that version and stages it as below. By hand: build the new binary
    (`git pull && make install`), confirm `steemvmd version` prints the new
    version, then stage it into cosmovisor's upgrade slot **without running
    it**:

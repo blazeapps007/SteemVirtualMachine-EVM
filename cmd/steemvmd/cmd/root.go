@@ -63,6 +63,10 @@ func NewRootCmd() *cobra.Command {
 				return err
 			}
 
+			if isNodeStart(cmd) {
+				clientCtx = withoutNodeKeys(clientCtx)
+			}
+
 			if err := client.SetCmdClientContextHandler(clientCtx, cmd); err != nil {
 				return err
 			}

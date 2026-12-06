@@ -93,6 +93,21 @@ func TestRestoreSlashing(t *testing.T) {
 		return k, ctx, addr
 	}
 
+	restoreEvent := func(ctx sdk.Context) map[string]string {
+		var found []map[string]string
+		for _, e := range ctx.EventManager().Events() {
+			if e.Type == types.EventTypeSlashingRestore {
+				attrs := map[string]string{}
+				for _, a := range e.Attributes {
+					attrs[a.Key] = a.Value
+				}
+				found = append(found, attrs)
+			}
+		}
+		require.Len(t, found, 1, "exactly one %s event", types.EventTypeSlashingRestore)
+		return found[0]
+	}
+
 	// The values of proposal 1: restored, and the window restarts clean.
 	k, ctx, addr := seed(100800, "0.001")
 	require.NoError(t, k.RestoreSlashing(ctx))
@@ -102,8 +117,16 @@ func TestRestoreSlashing(t *testing.T) {
 	has, err := k.Tally.Has(ctx, addr)
 	require.NoError(t, err)
 	require.False(t, has)
+	require.Equal(t, map[string]string{
+		types.AttributeKeyRestored:              "true",
+		types.AttributeKeySlashWindow:           "14400",
+		types.AttributeKeySlashFraction:         "0.010000000000000000",
+		types.AttributeKeyPreviousSlashWindow:   "100800",
+		types.AttributeKeyPreviousSlashFraction: "0.001000000000000000",
+		types.AttributeKeyTalliesCleared:        "1",
+	}, restoreEvent(ctx))
 
-	// Governance changed a value since: hands off.
+	// Governance changed a value since: hands off, and the event says so.
 	k, ctx, addr = seed(50400, "0.001")
 	require.NoError(t, k.RestoreSlashing(ctx))
 	p, err = k.Params.Get(ctx)
@@ -112,4 +135,8 @@ func TestRestoreSlashing(t *testing.T) {
 	has, err = k.Tally.Has(ctx, addr)
 	require.NoError(t, err)
 	require.True(t, has)
+	ev := restoreEvent(ctx)
+	require.Equal(t, "false", ev[types.AttributeKeyRestored])
+	require.Equal(t, "50400", ev[types.AttributeKeySlashWindow])
+	require.Equal(t, "0", ev[types.AttributeKeyTalliesCleared])
 }

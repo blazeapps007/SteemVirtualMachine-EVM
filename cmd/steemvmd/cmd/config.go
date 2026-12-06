@@ -70,10 +70,14 @@ func initAppConfig() (string, interface{}) {
 	evmCfg := cosmosevmserverconfig.DefaultEVMConfig()
 	evmCfg.EVMChainID = app.EVMChainID
 
+	// See node_keys.go.
+	jsonRPCCfg := cosmosevmserverconfig.DefaultJSONRPCConfig()
+	jsonRPCCfg.AllowInsecureUnlock = false
+
 	customAppConfig := CustomAppConfig{
 		Config:  *srvCfg,
 		EVM:     *evmCfg,
-		JSONRPC: *cosmosevmserverconfig.DefaultJSONRPCConfig(),
+		JSONRPC: *jsonRPCCfg,
 		TLS:     *cosmosevmserverconfig.DefaultTLSConfig(),
 	}
 

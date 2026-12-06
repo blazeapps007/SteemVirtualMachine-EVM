@@ -51,6 +51,15 @@ import (
 // that release's diff (11 files: x/vm/statedb, x/feemarket/keeper/abci,
 // precompiles/common/utils, evmd/mempool, plus tests) doesn't touch
 // ante/cosmos.go at all. This fork needs no update for that bump.
+//
+// Re-diffed against cosmos/evm v0.7.4 and v0.7.5: ante/cosmos.go is unchanged.
+// v0.7.4's tip-cap clamp lives in vmante.NewDynamicFeeChecker, which this
+// fork calls. v0.7.5's ante-verified-sender rule is satisfied by delegating
+// Ethereum txs to evmante.NewAnteHandler (its MonoDecorator calls
+// SetAnteVerifiedSender). No msg type needs v0.7.5's DenyListMsgRouter: the
+// steembridge checks below never reject a tx, they only decide whether its
+// fees are waived, so a msg dispatched by authz or gov bypasses nothing (the
+// outer tx simply pays fees).
 func newSteembridgeAnteHandler(
 	options evmante.HandlerOptions,
 	bridgeKeeper steembridgekeeper.Keeper,

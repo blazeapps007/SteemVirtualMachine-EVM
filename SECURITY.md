@@ -13,7 +13,7 @@ example with a GitHub security advisory on this repository.
 |---|---|
 | Go toolchain | 1.26.9 (`go.mod` toolchain; images build on `golang:1.26.9-trixie`) |
 | Cosmos SDK | v0.54.4 |
-| cosmos/evm | v0.7.3 (includes the upstream fix that makes EVM state commits atomic when precompiles run) |
+| cosmos/evm | v0.7.5 (v0.7.3's atomic EVM state commits when precompiles run, the 6 v0.7.4 advisories and the 25 v0.7.5 advisories; see the upstream CHANGELOG. v0.7.5 enables the Osaka hardfork, requires every `MsgEthereumTx` to be verified by the EVM ante handler, and re-runs the ante chain in `PrepareProposal`) |
 | CometBFT | v0.39.4 |
 | ibc-go | v11.2.0 |
 | gRPC | v1.84.0 |

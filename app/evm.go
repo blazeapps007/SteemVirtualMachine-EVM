@@ -136,6 +136,9 @@ func (app *App) registerEVMModules(appOpts servertypes.AppOptions) error {
 		app.TransferKeeper,
 		app.IBCKeeper.ChannelKeeper,
 		app.IBCKeeper.ClientKeeper,
+		// v0.7.5: the ICS02 precompile's updateClient enforces the ibc-go v2
+		// relayer allowlist (GHSA-g43m-jhw6-7whg).
+		app.IBCKeeper.ClientV2Keeper,
 		*app.GovKeeper,
 		app.SlashingKeeper,
 		app.appCodec,
@@ -278,8 +281,15 @@ func (app *App) configureEVMMempool(appOpts servertypes.AppOptions, logger log.L
 
 	app.EVMMempool = mempool
 
-	proposalHandler := baseapp.
-		NewDefaultProposalHandler(mempool, NewNoCheckProposalTxVerifier(app.BaseApp))
+	// The BaseApp itself is the ProposalTxVerifier, so PrepareProposal re-runs
+	// the full ante chain on every tx at the proposal's height and time (as
+	// cosmos/evm's evmd does since v0.7.5, GHSA-w34r-rx2v-f69q). The mempool
+	// validated each tx against the last committed block only; a tx that has
+	// expired since (timeout_height / timeout_timestamp) used to be proposed,
+	// rejected by every validator in ProcessProposal, and stall finalization.
+	// It also counts the free-attestation quota (ConsumeFreeDepositQuota) per
+	// proposal height, exactly as block execution will.
+	proposalHandler := baseapp.NewDefaultProposalHandler(mempool, app.BaseApp)
 
 	insertTxHandler := mempool.NewInsertTxHandler(app.TxDecode)
 	reapTxsHandler := mempool.NewReapTxsHandler()

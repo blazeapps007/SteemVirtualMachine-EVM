@@ -337,13 +337,7 @@ if [ -z "$KEYRING" ]; then
 fi
 [ -w "$CONFIG_TOML" ] || die "can't write $CONFIG_TOML — run this as the owner of the node home (usually root: sudo ./reset.sh)."
 
-# During a coordinated upgrade (the branch carries a stage-vX.Y.Z service), which
-# binary cosmovisor must run after a reset depends on whether the upgrade has
-# already applied — update.sh works that out; this script doesn't.
-SERVICES="$($COMPOSE --profile stage config --services)" || die "docker-compose.yml does not parse."
-if printf '%s\n' "$SERVICES" | grep -q '^stage-v'; then
-  die "a coordinated upgrade is pending on this branch ($(printf '%s\n' "$SERVICES" | grep '^stage-v' | tr '\n' ' ')). Use ./update.sh --reset instead — it stages the new binary and points cosmovisor at the right one. Nothing was touched."
-fi
+$COMPOSE config --services >/dev/null || die "docker-compose.yml does not parse."
 
 TARGET_CHAIN="$(tr -d '\r' < Instructions/genesis.json | jq -r '.chain_id // empty')"
 [ -n "$TARGET_CHAIN" ] || die "Instructions/genesis.json has no chain_id."
@@ -416,6 +410,20 @@ for v in STEEMVM_IMAGE ORACLE_GO_IMAGE ORACLE_PYTHON_IMAGE ORACLE_JS_IMAGE; do
   [ -z "${!v:-}" ] && [ -n "$d" ] && export "$v=$d"
 done
 ROOT_PINS="$(./unpin_images.sh --check)"
+
+# A reset state-syncs the SAME chain on the node image's binary, so that image
+# must be the version the chain runs today. Around a coordinated upgrade (the
+# compose default still on the applied version, or already on one the chain has
+# not reached) it may not be — update.sh --resync stages the right one.
+if [ "$NEW_CHAIN" = "0" ] && [ "$REJOIN_ONLY" = "0" ]; then
+  CHAIN_VER="$(curl -fsS -m 15 "${SEED_RPC%/}/abci_info" 2>/dev/null | jq -r '.result.response.version // empty' 2>/dev/null || true)"
+  IMAGE_TAG="${STEEMVM_IMAGE##*:}"; IMAGE_TAG="${IMAGE_TAG#v}"
+  if [ -z "$CHAIN_VER" ]; then
+    warn "could not read the chain's software version from $SEED_RPC — assuming $STEEMVM_IMAGE matches it."
+  elif [ "$CHAIN_VER" != "$IMAGE_TAG" ]; then
+    die "the chain runs steemvmd $CHAIN_VER, but the node image is $STEEMVM_IMAGE. Use ./update.sh --resync instead — it state-syncs on the binary the chain runs. (A node that is merely behind or stopped needs neither: start it and it catches up.) Nothing was touched."
+  fi
+fi
 
 # A reset on the same chain needs no rejoin, unless this node's validator isn't
 # on it: a first run that moved chains but stopped before create-validator

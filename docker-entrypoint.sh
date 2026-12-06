@@ -57,13 +57,29 @@ fi
 mkdir -p /root/.steemvm/cosmovisor/genesis/bin
 CURRENT_LINK=/root/.steemvm/cosmovisor/current
 GENESIS_DIR=/root/.steemvm/cosmovisor/genesis
+#
+# One exception: a node that HAS chain state and runs a DIFFERENT version from
+# genesis/bin keeps it. That is a node whose image was moved to the next
+# release before the upgrade height: running the new binary early would make
+# x/upgrade halt it ("BINARY UPDATED BEFORE TRIGGER"). Its new binary is only
+# staged below, and cosmovisor switches to it at the height. A wiped home
+# (reset.sh, update.sh --resync: state-sync to the tip) or a fresh one has no
+# application.db and takes the image's binary as before.
+VER="$(/root/go/bin/steemvmd version 2>/dev/null || true)"
+GENESIS_BIN=/root/.steemvm/cosmovisor/genesis/bin/steemvmd
 if [ ! -e "$CURRENT_LINK" ] || [ "$(readlink -f "$CURRENT_LINK" 2>/dev/null)" = "$(readlink -f "$GENESIS_DIR" 2>/dev/null)" ]; then
-  cp /root/go/bin/steemvmd /root/.steemvm/cosmovisor/genesis/bin/steemvmd
+  GENESIS_VER="$("$GENESIS_BIN" version 2>/dev/null || true)"
+  if [ -n "$GENESIS_VER" ] && [ -n "$VER" ] && [ "$GENESIS_VER" != "$VER" ] \
+     && [ -d /root/.steemvm/data/application.db ]; then
+    echo "entrypoint: this image is steemvmd $VER, the node runs $GENESIS_VER (cosmovisor genesis) — keeping $GENESIS_VER." >&2
+    echo "entrypoint: $VER is staged in cosmovisor/upgrades/v$VER and runs when the chain's v$VER upgrade height is reached." >&2
+  else
+    cp /root/go/bin/steemvmd "$GENESIS_BIN.new" && mv -f "$GENESIS_BIN.new" "$GENESIS_BIN"
+  fi
 fi
 # Stage this image's binary under its own stamped version name too.
 # cosmovisor swaps to it only when an on-chain plan of that exact name
 # reaches its height, so a mismatched build can't be mis-staged.
-VER="$(/root/go/bin/steemvmd version 2>/dev/null || true)"
 if [ -n "$VER" ]; then
   mkdir -p "/root/.steemvm/cosmovisor/upgrades/v$VER/bin"
   cp /root/go/bin/steemvmd "/root/.steemvm/cosmovisor/upgrades/v$VER/bin/steemvmd"
@@ -82,5 +98,6 @@ exec /root/go/bin/cosmovisor run start \
   --json-rpc.enable \
   --json-rpc.address "0.0.0.0:8545" \
   --json-rpc.ws-address "0.0.0.0:8546" \
+  --json-rpc.allow-insecure-unlock=false \
   --json-rpc.api "eth,net,web3,txpool,debug" \
   --json-rpc.enable-indexer

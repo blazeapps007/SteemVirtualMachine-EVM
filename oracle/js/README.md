@@ -81,7 +81,7 @@ cp ../.env.example ../.env    # then edit oracle/.env with your validator key
 docker compose --profile js up -d   # from the repo root
 ```
 
-This pulls `steemblazer/steemvm-oracle-js:v0.0.8`. To build it yourself, build from `oracle/` so
+This pulls `steemblazer/steemvm-oracle-js:v0.0.9`. To build it yourself, build from `oracle/` so
 the image includes `multisig/vectors.json`: `docker build -f oracle/js/Dockerfile oracle`.
 
 ## Local development (no local Node/Go needed — everything runs via Docker)

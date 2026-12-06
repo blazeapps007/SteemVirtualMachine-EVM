@@ -8,11 +8,13 @@ services:
     # in the repo-root .env: that overrides this default on every later release;
     # the scripts comment such pins out (unpin_images.sh).
     #
-    # For a future coordinated upgrade, keep this default on the APPLIED
-    # version and add a one-off `stage-vX.Y.Z` service (profile "stage") that
-    # copies the new binary into cosmovisor/upgrades/vX.Y.Z/bin — update.sh
-    # stages any such service. Bumping this default before the upgrade height
-    # makes cosmovisor run the new binary early, and x/upgrade halts it
+    # Coordinated upgrades go through cosmovisor: update.sh reads the chain's
+    # scheduled plan and copies <repo>:<plan name> into
+    # cosmovisor/upgrades/<plan name>/bin, and cosmovisor switches at the
+    # height. Keep this default on the version the chain RUNS until that height
+    # has passed. Images from v0.0.9 on refuse to run a newer binary early on a
+    # node with chain state (docker-entrypoint.sh only stages it), but older
+    # ones would run it, and x/upgrade halts the node
     # ("BINARY UPDATED BEFORE TRIGGER").
     #
     # `docker compose up -d` alone still works with zero setup: if the image
@@ -81,13 +83,16 @@ services:
   # price-feed txs are NOT (see oracle/PROTOCOL.md) and need a funded account.
   # If oracle/.env has no key, the client just restart-loops harmlessly
   # ("provide the signing key") until you add one — the node is unaffected.
-  # Each oracle service defaults to this release's published image — the same
-  # version tag as the node (no local build unless that image can't be pulled;
-  # same pull-or-fallback-build pattern as the `steemvm` service above). Bump
-  # all four tags together on a release. Override with ORACLE_GO_IMAGE /
+  # Each oracle service defaults to this release's published image (no local
+  # build unless that image can't be pulled; same pull-or-fallback-build
+  # pattern as the `steemvm` service above). The oracle is not consensus: its
+  # three tags move to the new release AS SOON AS it is published (update.sh
+  # moves the running oracle right away), while the node's tag above waits for
+  # the upgrade height. A release's oracle must therefore work with the chain
+  # both before and after its upgrade. Override with ORACLE_GO_IMAGE /
   # ORACLE_PYTHON_IMAGE / ORACLE_JS_IMAGE on the command line — not in .env (see above).
   oracle-go:
-    image: ${ORACLE_GO_IMAGE:-steemblazer/steemvm-oracle-go:v0.0.8}
+    image: ${ORACLE_GO_IMAGE:-steemblazer/steemvm-oracle-go:v0.0.9}
     build:
       context: .
       dockerfile: oracle/go/Dockerfile
@@ -103,7 +108,7 @@ services:
     profiles: ["go"]
 
   oracle-python:
-    image: ${ORACLE_PYTHON_IMAGE:-steemblazer/steemvm-oracle-python:v0.0.8}
+    image: ${ORACLE_PYTHON_IMAGE:-steemblazer/steemvm-oracle-python:v0.0.9}
     build:
       # oracle/, not oracle/python: the image ships oracle/multisig/vectors.json.
       context: ./oracle
@@ -120,7 +125,7 @@ services:
     profiles: ["python"]
 
   oracle-js:
-    image: ${ORACLE_JS_IMAGE:-steemblazer/steemvm-oracle-js:v0.0.8}
+    image: ${ORACLE_JS_IMAGE:-steemblazer/steemvm-oracle-js:v0.0.9}
     build:
       # oracle/, not oracle/js: the image ships oracle/multisig/vectors.json.
       context: ./oracle
