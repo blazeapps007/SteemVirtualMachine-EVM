@@ -2,7 +2,7 @@
 
 This is a complete reference of every gRPC `Query`/`Msg` service and every grpc-gateway REST
 endpoint exposed by `steemvmd`, covering both this chain's custom modules and the standard
-Cosmos SDK v0.54.4 / cosmos/evm v0.7.3 / ibc-go v11.2.0 modules it wires up. It was compiled by
+Cosmos SDK v0.54.4 / cosmos/evm v0.7.5 / ibc-go v11.2.0 modules it wires up. It was compiled by
 reading the actual `.proto` sources — this repo's own `proto/steemvm/**` for the custom modules,
 and the vendored dependency proto sources (`google.golang.org` module cache) for everything else
 — not by guessing endpoint shapes. Only modules actually present in `app/app_config.go`'s module
@@ -10,7 +10,9 @@ set are documented; nothing here is invented. (The upstream sections were compil
 patch releases, `v0.54.3` / `v0.7.1` / `v11.0.0`; the bumps since are patch-level.)
 
 Mainnet's public endpoints: REST `https://api.steemvmscan.com`, CometBFT RPC
-`https://rpc.steemvmscan.com`. Public gRPC is not offered; run your own node for it.
+`https://rpc.steemvmscan.com` (WebSocket at `/websocket`), EVM JSON-RPC
+`https://evm.steemvmscan.com` and EVM JSON-RPC WebSocket `wss://evm-ws.steemvmscan.com`. Public gRPC
+is not offered; run your own node for it.
 
 For the EVM JSON-RPC surface (`eth_*`, `net_*`, `web3_*`) and the two static precompiles
 (steembridge at `0x...0900`, oracledata at `0x...0902`), see the companion EVM/precompile
@@ -493,9 +495,9 @@ a direct message.
 
 ---
 
-## cosmos/evm v0.7.3 modules
+## cosmos/evm v0.7.5 modules
 
-Proto sources read from the vendored `github.com/cosmos/evm@v0.7.3` module cache
+Proto sources read from the vendored `github.com/cosmos/evm@v0.7.5` module cache
 (`proto/cosmos/evm/**`). Wired in `app/evm.go`; EVM chain id `81630` (`0x13ede`), evm denom `asteem`
 (18 dec). All three below are also directly reachable through the EVM JSON-RPC surface (`eth_*`
 etc.) documented in the companion EVM reference — the entries here are the Cosmos-side gRPC/REST

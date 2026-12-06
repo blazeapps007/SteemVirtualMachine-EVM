@@ -10,8 +10,9 @@ IOracleData constant ORACLEDATA_CONTRACT = IOracleData(ORACLEDATA_PRECOMPILE_ADD
 /**
  * @title IOracleData — SteemVM price feed precompile (x/oracle/data)
  * @dev Read-only access to the on-chain, validator-attested exchange rates.
- * Rates are the power-weighted median of the 2/3-consensus votes, refreshed once
- * per vote period (~1h), so a price may be up to ~1–2h stale.
+ * Rates are the power-weighted median of the votes, accepted only when voters hold at
+ * least vote_threshold (50%) of bonded power. Refreshed once per vote period (~1h),
+ * so a price may be up to ~1–2h stale.
  *
  * Rates are returned as fixed-point with 18 decimals (a rate of 1.5 is
  * 1500000000000000000), matching cosmossdk.io/math.LegacyDec's internal scale —

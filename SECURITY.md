@@ -1,11 +1,12 @@
 # Security
 
-Security posture of SteemVM as of release **v0.0.8** (mainnet `SteemVM-Manaslu-81630`, launched
-from genesis on v0.0.8): what the chain enforces, what it trusts, what is known and not yet fixed,
-and how the published images are built.
+Security posture of SteemVM as of release **v0.0.9** (mainnet `SteemVM-Manaslu-81630`, launched
+from genesis on v0.0.8 and upgraded in place to v0.0.9): what the chain enforces, what it trusts,
+what is known and not yet fixed, and how the published images are built.
 
-**Reporting a vulnerability.** Don't open a public issue. Contact the maintainers privately, for
-example with a GitHub security advisory on this repository.
+**Reporting a vulnerability.** All reports are public: open an issue on this repository's GitHub
+issue tracker. There is no private reporting channel (GitHub private vulnerability reporting is
+turned off). Include the affected component and release, how to reproduce it, and its impact.
 
 ## Dependency set
 

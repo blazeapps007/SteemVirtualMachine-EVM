@@ -11,7 +11,7 @@ one at a time per validator (they'd race on the same signing key and scan cursor
 | JS / Node | [`js/`](js/) | Port; see [`js/README.md`](js/README.md) |
 
 All three are published as images tagged with the chain release
-(`steemblazer/steemvm-oracle-{go,python,js}:v0.0.8`), which `docker-compose.yml` uses by default.
+(`steemblazer/steemvm-oracle-{go,python,js}:v0.0.9`), which `docker-compose.yml` uses by default.
 
 ## What they do
 

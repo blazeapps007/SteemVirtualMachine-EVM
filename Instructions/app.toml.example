@@ -78,7 +78,11 @@ query-gas-limit = "0"
   ws-origins = ["127.0.0.1", "localhost"]
 
 [mempool]
-  max-txs = -1
+  # Ignored by `steemvmd start`: cosmos/evm's start command always sets
+  # --mempool.max-txs=0, which enables the app-side EVM mempool that
+  # config.toml's mempool.type = "app" requires. -1 here would mean "disabled"
+  # and, if passed as a flag, makes the node refuse to start.
+  max-txs = 0
 
 [rpc]
   cors_allowed_origins = ["*"]

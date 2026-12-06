@@ -1,9 +1,9 @@
 # SteemVM EVM JSON-RPC Reference
 
 SteemVM exposes a go-ethereum-compatible JSON-RPC interface over the Cosmos SDK
-v0.54 + cosmos/evm v0.7.3 EVM layer. This document is a from-source reference for:
+v0.54 + cosmos/evm v0.7.5 EVM layer. This document is a from-source reference for:
 
-1. every JSON-RPC namespace/method actually wired up by `cosmos/evm@v0.7.3` and
+1. every JSON-RPC namespace/method actually wired up by `cosmos/evm@v0.7.5` and
    which of them are live on this chain's deployment,
 2. this chain's two custom static precompiles (`steembridge`, `oracledata`) plus
    the dynamically-registered SBD ERC20, with full ABIs, and
@@ -12,7 +12,7 @@ v0.54 + cosmos/evm v0.7.3 EVM layer. This document is a from-source reference fo
 All facts below were verified against this repository's source
 (`app/evm.go`, `app/register_sbd.go`, `cmd/steemvmd/cmd/config.go`,
 `docker-compose.yml`, `Instructions/genesis.json`, `precompiles/**`) and the
-vendored `github.com/cosmos/evm@v0.7.3` module (`rpc/apis.go`,
+vendored `github.com/cosmos/evm@v0.7.5` module (`rpc/apis.go`,
 `rpc/namespaces/ethereum/**`, `server/config/config.go`). Anything that could
 not be confirmed from source is called out explicitly rather than guessed.
 
@@ -24,6 +24,7 @@ not be confirmed from source is called out explicitly rather than guessed.
 | EVM chain-id | `81630` (`0x13ede`) |
 | Gas price floor | 1 gwei (feemarket `min_gas_price`; base fee never drops below it) |
 | Public JSON-RPC | `https://evm.steemvmscan.com` |
+| Public JSON-RPC WebSocket | `wss://evm-ws.steemvmscan.com` (`eth_subscribe`) |
 | EVM explorer | `https://evmscan.steemvmscan.com` |
 | Native/gas denom | `asteem` (18 decimals) — the EVM's native value/gas unit; 1 `asteem` = 1 wei-equivalent at the EVM layer |
 | Bridged stablecoin | `asbd` (18 decimals on the EVM side; native bank denom `asbd`, display `sbd`) |
@@ -64,7 +65,7 @@ cast balance 0xYourAddress --rpc-url http://localhost:8545 --ether
 
 ## Operational note: which namespaces are actually live
 
-`cosmos/evm@v0.7.3`'s library default (`server/config.GetDefaultAPINamespaces()`,
+`cosmos/evm@v0.7.5`'s library default (`server/config.GetDefaultAPINamespaces()`,
 `server/config/config.go`) is:
 
 ```go
@@ -484,13 +485,13 @@ main();
 ## Summary of what's verified vs. not
 
 Verified directly from source (written at `cosmos/evm@v0.7.1`; the chain now
-builds the `v0.7.3` patch release):
+builds the `v0.7.5` patch release):
 - The five enabled namespaces on the Docker deployment (`eth`, `net`, `web3`,
   `txpool`, `debug`) and the library's un-flagged default (`eth`, `net`,
   `web3`) — `cmd/steemvmd/cmd/config.go`, `Instructions/app.toml.example`,
   `docker-entrypoint.sh`, `cosmos/evm`'s `server/config/config.go`.
 - Every method listed per namespace, read from the actual Go method sets in
-  `cosmos/evm@v0.7.3`'s `rpc/namespaces/ethereum/{eth,eth/filters,net,web3,txpool,debug}/api.go`.
+  `cosmos/evm@v0.7.5`'s `rpc/namespaces/ethereum/{eth,eth/filters,net,web3,txpool,debug}/api.go`.
 - Both static precompiles' full ABI and Go dispatch (`ISteemBridge.sol`,
   `abi.json`, `steembridge.go`/`tx.go`/`query.go`; `IOracleData.sol`,
   `abi.json`, `oracledata.go`), their fixed addresses, and their

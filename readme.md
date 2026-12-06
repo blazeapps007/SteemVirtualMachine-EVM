@@ -48,6 +48,7 @@ providing a full Ethereum execution layer (JSON-RPC, ERC-20, EIP-1559 fee market
 |---|---|
 | Project site (supply, `svm.bank` reserves, solvency) | <https://svmapp.com> |
 | EVM JSON-RPC | `https://evm.steemvmscan.com` |
+| EVM JSON-RPC WebSocket | `wss://evm-ws.steemvmscan.com` |
 | CometBFT RPC | `https://rpc.steemvmscan.com` |
 | Cosmos REST | `https://api.steemvmscan.com` |
 | Explorer (Cosmos txs) | <https://steemvmscan.com> |
@@ -147,7 +148,7 @@ Steem username and Steem active key, then installs Docker and runs the whole
 validator setup:
 
 ```sh
-curl -fsSL https://raw.githubusercontent.com/blazeapps007/SteemVirtualMachine-EVM/release/v0.0.8/install.sh | sudo bash
+curl -fsSL https://raw.githubusercontent.com/blazeapps007/SteemVirtualMachine-EVM/release/v0.0.9/install.sh | sudo bash
 ```
 
 Step by step: [One-click validator on DigitalOcean](Instructions/README.md#one-click-validator-on-digitalocean).

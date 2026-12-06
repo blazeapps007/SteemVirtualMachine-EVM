@@ -41,7 +41,7 @@ raw TCP port for p2p.
 4. Paste:
 
    ```sh
-   curl -fsSL https://raw.githubusercontent.com/blazeapps007/SteemVirtualMachine-EVM/release/v0.0.8/install.sh | sudo bash
+   curl -fsSL https://raw.githubusercontent.com/blazeapps007/SteemVirtualMachine-EVM/release/v0.0.9/install.sh | sudo bash
    ```
 
 5. Enter your **Steem username** and your **Steem active private key** (shown
@@ -726,6 +726,7 @@ The network's own public endpoints, which you can use instead of running one:
 |---|---|
 | Project site (supply, `svm.bank` reserves, solvency) | <https://svmapp.com> |
 | EVM JSON-RPC (MetaMask: chain ID `81630`, currency `STEEM`) | `https://evm.steemvmscan.com` |
+| EVM JSON-RPC WebSocket (`eth_subscribe`) | `wss://evm-ws.steemvmscan.com` |
 | CometBFT RPC | `https://rpc.steemvmscan.com` |
 | Cosmos REST | `https://api.steemvmscan.com` |
 | Explorer, Cosmos txs | <https://steemvmscan.com> |
