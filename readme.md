@@ -19,8 +19,8 @@ Two things make SteemVM more than a generic bridge:
   (`alice`) to a chain address, verified by validator attestation and confirmed
   by the address owner. Contracts can resolve `alice` on-chain.
 - **Validators are accountable Steem participants.** Anonymous validators cannot
-  join: every validator must prove ownership of a Steem account and publish that
-  account's public keys on-chain (see [Validator identity](#validator-identity)).
+  join: every validator must prove ownership of a Steem account
+  (see [Validator identity](#validator-identity)).
 
 Built on **Cosmos SDK v0.54** + **CometBFT**, with **[cosmos/evm](https://github.com/cosmos/evm)**
 providing a full Ethereum execution layer (JSON-RPC, ERC-20, EIP-1559 fee market).
@@ -83,8 +83,9 @@ account has gas to confirm with.
 
 **Validator identity** — whenever the name service is enabled, a validator's
 `moniker` must be a registered, ACTIVE Steem username **owned by that
-validator's own account**, and its `details` field must carry the account's
-`owner`/`active`/`posting` public keys. This is enforced in the staking message
+validator's own account**. (Until v0.0.9 its `details` field also had to carry
+the account's `owner`/`active`/`posting` public keys; from v0.0.9 `details` is
+free text.) This is enforced in the staking message
 server (`app/stakinggate`), so it holds on every route: `create-validator` and
 `edit-validator` are rejected otherwise, and the identity cannot be stripped after
 the fact.

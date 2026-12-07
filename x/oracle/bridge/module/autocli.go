@@ -128,7 +128,7 @@ func (am AppModule) AutoCLIOptions() *autocliv1.ModuleOptions {
 				{
 					RpcMethod:      "ValidatorIdentity",
 					Use:            "validator-identity [validator-address]",
-					Short:          "Show the Steem identity (username + owner/active/posting keys) embedded in a validator's Description",
+					Short:          "Show a validator's Steem identity: its username (moniker), plus owner/active/posting keys if its details still carry them",
 					PositionalArgs: []*autocliv1.PositionalArgDescriptor{{ProtoField: "validator_address"}},
 				},
 			},

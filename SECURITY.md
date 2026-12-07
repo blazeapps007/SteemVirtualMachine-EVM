@@ -23,7 +23,8 @@ turned off). Include the affected component and release, how to reproduce it, an
 ## What the chain enforces
 
 **Validator identity.** Every validator's moniker must be an ACTIVE Steem name link owned by its
-operator, and its `details` must carry the account's owner/active/posting public keys.
+operator. (Since v0.0.9 its `details` no longer has to carry the account's Steem public keys:
+nothing read them, and svm.bank's multisig uses the Steem account's own authorities.)
 `app/stakinggate` wraps x/staking's `MsgServer`, so the rule holds on every route: direct txs,
 authz, ICA, governance, and the EVM staking precompile `0x…0800`, which is built on the same gated
 server. Only Ethereum txs go to cosmos/evm's ante handler; every Cosmos tx, including one with the

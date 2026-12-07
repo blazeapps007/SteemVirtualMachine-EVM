@@ -7,12 +7,15 @@ import (
 	"github.com/btcsuite/btcd/btcutil/base58"
 )
 
-// ValidatorIdentity is the Steem identity a validator must supply to create (or
-// keep) a validator. It binds the validator's operator account to a registered
-// Steem username and records the account's three Steem authority public keys.
-// The username is the validator's staking Description.moniker; the three keys
-// are packed into Description.details. Both are persisted by x/staking, so no
-// separate module state is needed.
+// ValidatorIdentity is a validator's Steem identity: its Steem username (the
+// staking Description.moniker) and, for validators that still carry them, the
+// account's three Steem authority public keys packed into Description.details.
+// Both are persisted by x/staking, so no separate module state is needed.
+//
+// Until v0.0.9 the keys were mandatory for MsgCreate/EditValidator. Since
+// v0.0.9 only the moniker is enforced (keeper.ValidateValidatorCreationEligibility)
+// and details is free text; this parser now only serves the ValidatorIdentity
+// query, which reports the keys when details is still in this format.
 type ValidatorIdentity struct {
 	SteemUsername string
 	OwnerPubkey   string

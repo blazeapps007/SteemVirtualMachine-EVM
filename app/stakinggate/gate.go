@@ -46,8 +46,8 @@ func init() {
 
 // IdentityChecker is the slice of the steembridge keeper the gate needs.
 type IdentityChecker interface {
-	ValidateValidatorCreationEligibility(ctx context.Context, operatorValBytes []byte, moniker, details string) error
-	ValidateValidatorEdit(ctx context.Context, operatorValBytes []byte, editMoniker, editDetails string) error
+	ValidateValidatorCreationEligibility(ctx context.Context, operatorValBytes []byte, moniker string) error
+	ValidateValidatorEdit(ctx context.Context, operatorValBytes []byte, editMoniker string) error
 }
 
 // Gate holds the identity checker. The steembridge keeper depends on the staking
@@ -72,7 +72,7 @@ func (g *Gate) checkCreate(ctx context.Context, msg *stakingtypes.MsgCreateValid
 	if err != nil {
 		return errorsmod.Wrapf(sdkerrors.ErrInvalidAddress, "invalid validator address: %s", err)
 	}
-	if err := g.identity.ValidateValidatorCreationEligibility(ctx, valAddr.Bytes(), msg.Description.Moniker, msg.Description.Details); err != nil {
+	if err := g.identity.ValidateValidatorCreationEligibility(ctx, valAddr.Bytes(), msg.Description.Moniker); err != nil {
 		return errorsmod.Wrap(sdkerrors.ErrUnauthorized, err.Error())
 	}
 	return nil
@@ -86,7 +86,7 @@ func (g *Gate) checkEdit(ctx context.Context, msg *stakingtypes.MsgEditValidator
 	if err != nil {
 		return errorsmod.Wrapf(sdkerrors.ErrInvalidAddress, "invalid validator address: %s", err)
 	}
-	if err := g.identity.ValidateValidatorEdit(ctx, valAddr.Bytes(), msg.Description.Moniker, msg.Description.Details); err != nil {
+	if err := g.identity.ValidateValidatorEdit(ctx, valAddr.Bytes(), msg.Description.Moniker); err != nil {
 		return errorsmod.Wrap(sdkerrors.ErrUnauthorized, err.Error())
 	}
 	return nil

@@ -40,21 +40,21 @@ func TestValidateValidatorCreationEligibility(t *testing.T) {
 	seedActiveName(t, f, "blaze.apps", val.AccAddr)
 
 	// Happy path: moniker is a username registered, active, owned by this operator.
-	require.NoError(t, f.keeper.ValidateValidatorCreationEligibility(f.ctx, val.ValAddr.Bytes(), "blaze.apps", keysDetails()))
+	require.NoError(t, f.keeper.ValidateValidatorCreationEligibility(f.ctx, val.ValAddr.Bytes(), "blaze.apps"))
+	// Surrounding whitespace in the moniker is ignored.
+	require.NoError(t, f.keeper.ValidateValidatorCreationEligibility(f.ctx, val.ValAddr.Bytes(), "  blaze.apps "))
 
 	// Moniker/username with no active registration.
-	require.Error(t, f.keeper.ValidateValidatorCreationEligibility(f.ctx, val.ValAddr.Bytes(), "unregistered", keysDetails()))
+	require.Error(t, f.keeper.ValidateValidatorCreationEligibility(f.ctx, val.ValAddr.Bytes(), "unregistered"))
 
 	// Username registered, but to a DIFFERENT account than this operator.
 	other := newTestValidator(t, 10)
 	seedActiveName(t, f, "someoneelse", other.AccAddr)
-	require.Error(t, f.keeper.ValidateValidatorCreationEligibility(f.ctx, val.ValAddr.Bytes(), "someoneelse", keysDetails()))
+	require.Error(t, f.keeper.ValidateValidatorCreationEligibility(f.ctx, val.ValAddr.Bytes(), "someoneelse"))
 
-	// Empty moniker, and malformed / incomplete key blobs.
-	require.Error(t, f.keeper.ValidateValidatorCreationEligibility(f.ctx, val.ValAddr.Bytes(), "", keysDetails()))
-	require.Error(t, f.keeper.ValidateValidatorCreationEligibility(f.ctx, val.ValAddr.Bytes(), "blaze.apps", "not-an-identity"))
-	require.Error(t, f.keeper.ValidateValidatorCreationEligibility(f.ctx, val.ValAddr.Bytes(), "blaze.apps",
-		"owner=STMbad;active="+vActiveKey+";posting="+vPostingKey))
+	// Empty moniker.
+	require.Error(t, f.keeper.ValidateValidatorCreationEligibility(f.ctx, val.ValAddr.Bytes(), ""))
+	require.Error(t, f.keeper.ValidateValidatorCreationEligibility(f.ctx, val.ValAddr.Bytes(), "   "))
 }
 
 func TestValidateValidatorEdit(t *testing.T) {
@@ -67,25 +67,30 @@ func TestValidateValidatorEdit(t *testing.T) {
 
 	dnm := stakingtypes.DoNotModifyDesc
 
-	// Benign edit: neither moniker nor details changed -> allowed.
-	require.NoError(t, f.keeper.ValidateValidatorEdit(f.ctx, val.ValAddr.Bytes(), dnm, dnm))
+	// Moniker unchanged: allowed, whatever happens to details (free text since v0.0.9).
+	require.NoError(t, f.keeper.ValidateValidatorEdit(f.ctx, val.ValAddr.Bytes(), dnm))
 
-	// Edit details only (moniker sentinel): current moniker substituted, still valid.
-	require.NoError(t, f.keeper.ValidateValidatorEdit(f.ctx, val.ValAddr.Bytes(), dnm, keysDetails()))
-
-	// Edit that blanks details -> rejected (can't strip the keys).
-	require.Error(t, f.keeper.ValidateValidatorEdit(f.ctx, val.ValAddr.Bytes(), dnm, ""))
+	// Re-setting the moniker to the operator's own active name: allowed.
+	require.NoError(t, f.keeper.ValidateValidatorEdit(f.ctx, val.ValAddr.Bytes(), "blaze.apps"))
 
 	// Edit moniker to an unregistered username -> rejected.
-	require.Error(t, f.keeper.ValidateValidatorEdit(f.ctx, val.ValAddr.Bytes(), "unregistered", dnm))
+	require.Error(t, f.keeper.ValidateValidatorEdit(f.ctx, val.ValAddr.Bytes(), "unregistered"))
+
+	// Edit moniker to someone else's active name -> rejected.
+	other := newTestValidator(t, 16)
+	seedActiveName(t, f, "someoneelse", other.AccAddr)
+	require.Error(t, f.keeper.ValidateValidatorEdit(f.ctx, val.ValAddr.Bytes(), "someoneelse"))
+
+	// Blanking the moniker -> rejected.
+	require.Error(t, f.keeper.ValidateValidatorEdit(f.ctx, val.ValAddr.Bytes(), ""))
 }
 
 func TestValidateValidatorCreationEligibility_NameServiceDisabled(t *testing.T) {
 	f := initFixtureWithFakes(t)
 	// Name service left disabled (default): the gate is a no-op, even with junk input.
 	val := newTestValidator(t, 11)
-	require.NoError(t, f.keeper.ValidateValidatorCreationEligibility(f.ctx, val.ValAddr.Bytes(), "", ""))
-	require.NoError(t, f.keeper.ValidateValidatorCreationEligibility(f.ctx, val.ValAddr.Bytes(), "x", "garbage"))
+	require.NoError(t, f.keeper.ValidateValidatorCreationEligibility(f.ctx, val.ValAddr.Bytes(), ""))
+	require.NoError(t, f.keeper.ValidateValidatorCreationEligibility(f.ctx, val.ValAddr.Bytes(), "x"))
 }
 
 func TestValidateValidatorCreationEligibility_ParamsNotSet(t *testing.T) {
@@ -95,7 +100,7 @@ func TestValidateValidatorCreationEligibility_ParamsNotSet(t *testing.T) {
 	// absent the gate must skip (trust the seeded genesis validator), not panic.
 	require.NoError(t, f.keeper.Params.Remove(f.ctx))
 	val := newTestValidator(t, 14)
-	require.NoError(t, f.keeper.ValidateValidatorCreationEligibility(f.ctx, val.ValAddr.Bytes(), "x", "garbage"))
+	require.NoError(t, f.keeper.ValidateValidatorCreationEligibility(f.ctx, val.ValAddr.Bytes(), "x"))
 }
 
 func TestValidatorIdentityQuery_ByValoper(t *testing.T) {
@@ -123,4 +128,21 @@ func TestValidatorIdentityQuery_ByValoper(t *testing.T) {
 	unknown := newTestValidator(t, 13)
 	_, err = qs.ValidatorIdentity(f.ctx, &types.QueryValidatorIdentityRequest{ValidatorAddress: unknown.ValAddr.String()})
 	require.Error(t, err)
+}
+
+// A validator created since v0.0.9 may leave details empty or free text: the
+// query still returns its username, with empty keys.
+func TestValidatorIdentityQuery_WithoutKeys(t *testing.T) {
+	f := initFixtureWithFakes(t)
+	qs := keeper.NewQueryServerImpl(f.keeper)
+
+	val := newTestValidator(t, 17)
+	f.stakingKeeper.setValidatorWithDetails(val.ValAddr, "blaze.apps", "Runs SteemVM since genesis")
+
+	resp, err := qs.ValidatorIdentity(f.ctx, &types.QueryValidatorIdentityRequest{ValidatorAddress: val.ValAddr.String()})
+	require.NoError(t, err)
+	require.Equal(t, "blaze.apps", resp.SteemUsername)
+	require.Empty(t, resp.OwnerPubkey)
+	require.Empty(t, resp.ActivePubkey)
+	require.Empty(t, resp.PostingPubkey)
 }

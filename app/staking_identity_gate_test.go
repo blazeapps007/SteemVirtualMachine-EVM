@@ -34,19 +34,19 @@ type fakeIdentity struct {
 	createErr, editErr     error
 	createCalls, editCalls int
 	// what the last check was asked about
-	valBytes         []byte
-	moniker, details string
+	valBytes []byte
+	moniker  string
 }
 
-func (f *fakeIdentity) ValidateValidatorCreationEligibility(_ context.Context, v []byte, moniker, details string) error {
+func (f *fakeIdentity) ValidateValidatorCreationEligibility(_ context.Context, v []byte, moniker string) error {
 	f.createCalls++
-	f.valBytes, f.moniker, f.details = v, moniker, details
+	f.valBytes, f.moniker = v, moniker
 	return f.createErr
 }
 
-func (f *fakeIdentity) ValidateValidatorEdit(_ context.Context, v []byte, moniker, details string) error {
+func (f *fakeIdentity) ValidateValidatorEdit(_ context.Context, v []byte, moniker string) error {
 	f.editCalls++
-	f.valBytes, f.moniker, f.details = v, moniker, details
+	f.valBytes, f.moniker = v, moniker
 	return f.editErr
 }
 
@@ -97,14 +97,13 @@ func TestGateChecksTheMessagesOwnIdentity(t *testing.T) {
 
 	_, err := srv.CreateValidator(context.Background(), &stakingtypes.MsgCreateValidator{
 		ValidatorAddress: testOperator().String(),
-		Description:      stakingtypes.Description{Moniker: "blazed007", Details: "owner=STM1;active=STM2;posting=STM3"},
+		Description:      stakingtypes.Description{Moniker: "blazed007", Details: "free text, no Steem keys"},
 	})
 	require.NoError(t, err)
 
 	require.Equal(t, 1, identity.createCalls)
 	require.Equal(t, testOperator().Bytes(), identity.valBytes)
 	require.Equal(t, "blazed007", identity.moniker)
-	require.Equal(t, "owner=STM1;active=STM2;posting=STM3", identity.details)
 	require.Equal(t, 1, inner.creates)
 }
 

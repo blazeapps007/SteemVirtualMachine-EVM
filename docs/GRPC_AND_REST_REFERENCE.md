@@ -137,7 +137,7 @@ display, consensus code never reads it — and a `Withdrawal` that sits `REQUEST
 | `PendingNameRegistrations` | `/steemvm/steembridge/v1/pending_name_registrations` | Registrations still accumulating validator attestations. |
 | `AwaitingNameRegistrations` | `/steemvm/steembridge/v1/awaiting_name_registrations` | Registrations at threshold, waiting on the destination's `MsgConfirmName`. |
 | `AwaitingNameRegistrationsByDestination` | `/steemvm/steembridge/v1/awaiting_name_registrations_by_destination/{address}` | The subset of `AwaitingNameRegistrations` a given address can confirm. |
-| `ValidatorIdentity` | `/steemvm/steembridge/v1/validator_identity/{validator_address}` | The Steem `owner`/`active`/`posting` pubkeys and username parsed from a validator's staking `Description.details` (accepts valoper, account, or 0x form). |
+| `ValidatorIdentity` | `/steemvm/steembridge/v1/validator_identity/{validator_address}` | The Steem username (moniker) of a validator, plus the `owner`/`active`/`posting` pubkeys if its `Description.details` still carries them (empty otherwise) (accepts valoper, account, or 0x form). |
 
 **Msg service** — `steemvm.steembridge.v1.Msg` (6 methods, no REST annotations — sign & broadcast as a tx)
 
@@ -289,7 +289,7 @@ The validator-identity gate (`app/stakinggate`) wraps `MsgCreateValidator`/
 
 | RPC | Description |
 |---|---|
-| `CreateValidator` | Create a new validator — gated by the steembridge validator-identity check (moniker must be an ACTIVE name link, `Description.details` must embed `owner/active/posting=STM...` keys). |
+| `CreateValidator` | Create a new validator — gated by the steembridge validator-identity check (moniker must be an ACTIVE name link; before v0.0.9 `Description.details` also had to embed `owner/active/posting=STM...` keys). |
 | `EditValidator` | Edit an existing validator — same identity gate. |
 | `Delegate` | Delegate `asteem` to a validator. |
 | `BeginRedelegate` | Move a delegation from one validator to another. |

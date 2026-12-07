@@ -89,7 +89,7 @@ rejected, cap exhausted, non-bonded signer) falls through to the normal fee path
 | `pending-name-registrations` | — | Registrations still accumulating validator attestations. |
 | `awaiting-name-registrations` | — | Registrations at threshold, awaiting the destination's `confirm-name`. |
 | `awaiting-name-registrations-by-destination` | `[address]` | Registrations a given address can currently confirm. |
-| `validator-identity` | `[validator-address]` | The Steem identity (username + owner/active/posting pubkeys) parsed out of a validator's staking `Description`. Accepts operator (`steemvaloper...`), account (`steem1...`), or `0x` form. |
+| `validator-identity` | `[validator-address]` | The Steem identity parsed out of a validator's staking `Description`: the username (moniker), plus the owner/active/posting pubkeys if `details` still carries them (empty otherwise). Accepts operator (`steemvaloper...`), account (`steem1...`), or `0x` form. |
 
 ### 1.2 `oracledata` (Go package `x/oracle/data`, proto package `steemvm.oracle.data.v1`)
 
@@ -201,11 +201,11 @@ Gov-only (no direct signer): `update-params-proposal`, `set-send-enabled-proposa
 **Chain-specific gate:** `create-validator` and `edit-validator` pass through the gated staking
 `MsgServer` in `app/stakinggate`, on every route (direct tx, authz, ICA, the EVM precompile). Unless `steembridge`'s `name_service_enabled` param is off, `MsgCreateValidator` is
 rejected unless the validator's `moniker` is an **ACTIVE** name-service link (`confirm-name`
-already run) owned by that exact operator account, **and** `Description.details` embeds all three
-Steem keys in the literal form `owner=STM...;active=STM...;posting=STM...`. `edit-validator` is
-validated the same way on the *effective* post-edit moniker/details (an edit that leaves both at
-`types.DoNotModifyDesc` is unaffected and always passes) — so the identity can be set but never
-silently stripped. Genesis validators are exempt (steembridge's `Params` isn't set yet when genesis
+already run) owned by that exact operator account. (Before v0.0.9, `Description.details` also had
+to embed all three Steem keys as `owner=STM...;active=STM...;posting=STM...`; from v0.0.9 it is
+free text.) `edit-validator` is validated the same way on the new moniker (an edit that leaves the
+moniker at `types.DoNotModifyDesc` always passes) — so the identity can be set but never silently
+stripped. Genesis validators are exempt (steembridge's `Params` isn't set yet when genesis
 gentxs are delivered — see `x/oracle/bridge/keeper/validator_identity.go`).
 
 #### Tx

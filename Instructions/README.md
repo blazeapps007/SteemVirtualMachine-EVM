@@ -14,11 +14,11 @@ copies in `client.toml`/`genesis.json` (an existing home keeps its own copies).
 
 > **Read this first — validators must have a Steem identity.** SteemVM does not
 > let anonymous validators join. To create a validator you must prove you own a
-> Steem account by linking it to your chain address through the name service,
-> and publish that account's three public keys. Concretely, your validator's
-> **moniker must be your Steem username**, that username must have an **ACTIVE**
-> name link pointing at **your validator key's address**, and your
-> `details` field must carry your `owner`/`active`/`posting` public keys.
+> Steem account by linking it to your chain address through the name service.
+> Concretely, your validator's **moniker must be your Steem username**, and that
+> username must have an **ACTIVE** name link pointing at **your validator key's
+> address**. Until the v0.0.9 upgrade height, your `details` field must also carry
+> your `owner`/`active`/`posting` public keys; from v0.0.9 `details` is free text.
 > Steps 5 and 6 below do the linking; `create-validator` (step 9) is rejected
 > until they are done.
 
@@ -386,11 +386,12 @@ Field notes:
   `svm-register` transfer from in step 5, now ACTIVE-linked to this key. It is
   no longer a free-form display name: the chain verifies this username resolves
   to this validator's own account.
-- **`details` is mandatory** and must parse as
+- **`details` until the v0.0.9 upgrade height** is mandatory and must parse as
   `owner=STM…;active=STM…;posting=STM…` — the three keys from above, separated
   by `;`, in any order. Do **not** put your username here; the moniker carries
   it. Each key is format-checked on-chain, so a malformed `STM…` value is
-  rejected.
+  rejected. **From v0.0.9, `details` is free text** (or empty): the keys are no
+  longer required, and leaving them in is harmless.
 - `amount` is your self-stake in `asteem` (18 decimals):
   `1000000000000000000000asteem` = 1000 STEEM. It must be covered by your
   bridged balance (step 7).
@@ -421,9 +422,10 @@ docker exec -it steemvm-node /root/go/bin/steemvmd query steembridge validator-i
 ```
 
 > **Editing later**: `tx staking edit-validator` is held to the same rule. An
-> edit that leaves the moniker and details untouched is fine, but one that
-> rewrites either to something that no longer resolves to a valid, owned,
-> ACTIVE identity is rejected — you cannot strip your identity after the fact.
+> edit that leaves the moniker untouched is fine (from v0.0.9 you may change
+> `details` freely), but one that changes the moniker to something that doesn't
+> resolve to a valid, owned, ACTIVE identity is rejected — you cannot strip your
+> identity after the fact.
 
 ### Add more stake later
 
@@ -1112,9 +1114,10 @@ the halt as you can manage.
   validator with. The `svm-register` memo must contain *this* key's address.
   Re-register with the correct address (a newer confirmed link supersedes the
   old one).
-- **`create-validator` rejected: mentions Description.details / public key** —
-  `details` is missing, malformed, or a key isn't a valid `STM…` value. It must
-  read `owner=STM…;active=STM…;posting=STM…` with no `steem=` entry.
+- **`create-validator` rejected: mentions Description.details / public key**
+  (only before the v0.0.9 upgrade) — `details` is missing, malformed, or a key
+  isn't a valid `STM…` value. It must read `owner=STM…;active=STM…;posting=STM…`
+  with no `steem=` entry.
 - **Registration never appears** — validators only attest Steem's *irreversible*
   blocks, so allow a minute or two. Confirm you sent to `svm.bank`, sent at
   least `0.001 STEEM`, and used the `svm-register ` prefix followed by a space
