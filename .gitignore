@@ -50,3 +50,6 @@ validator.json
 validator-address.txt
 validator-mnemonic.txt
 steemvmd-exporttest
+
+# Draft release posts (published on the blog, not kept in the repo)
+Post.md
