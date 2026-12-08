@@ -184,7 +184,7 @@ one at once — with `docker compose --profile {go,python,js} up -d` (see
 
 **Requirements**
 
-- **Go 1.26.5 or newer** (`go.mod` pins toolchain `go1.26.9`, which Go fetches
+- **Go 1.26.6 or newer** (`go.mod` pins toolchain `go1.26.11`, which Go fetches
   automatically)
 - **A C compiler, with `CGO_ENABLED=1`** — not optional. cosmos/evm's secp256k1
   bindings are cgo-based, so a pure-Go build will fail. This also means the

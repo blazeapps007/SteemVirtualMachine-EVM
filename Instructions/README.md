@@ -937,7 +937,7 @@ covers that part.
 ### Build
 
 See the root [`readme.md`](../readme.md#building-from-source) for the exact
-prerequisites (Go 1.26.5+, a C compiler with `CGO_ENABLED=1` — cosmos/evm's
+prerequisites (Go 1.26.6+, a C compiler with `CGO_ENABLED=1` — cosmos/evm's
 secp256k1 bindings are cgo-based, so the binary can't be cross-compiled).
 From the repository root:
 

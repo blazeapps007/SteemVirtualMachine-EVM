@@ -8,7 +8,7 @@
 #   docker run --rm -v "$PWD":/workspace -w /workspace steemvm-build \
 #     bash -c 'make proto-gen && go build ./... && go test ./x/oracle/... ./relayer/...'
 
-FROM golang:1.26.5-trixie
+FROM golang:1.26.11-trixie
 
 # build-essential = gcc/make for CGO (secp256k1) and the Makefile; curl for the
 # Ignite installer; git for version stamping and proto tooling.

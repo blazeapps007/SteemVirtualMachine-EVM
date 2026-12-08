@@ -12,7 +12,7 @@ turned off). Include the affected component and release, how to reproduce it, an
 
 | Component | Version |
 |---|---|
-| Go toolchain | 1.26.9 (`go.mod` toolchain; images build on `golang:1.26.9-trixie`) |
+| Go toolchain | 1.26.11 (`go.mod` toolchain; images build on `golang:1.26.11-trixie`) |
 | Cosmos SDK | v0.54.5 (upstream retracted v0.54.0–v0.54.4 over a feegrant expiry-queue decode bug; the v0.0.9 upgrade runs the feegrant 2→3 store migration, a no-op on this chain, which started on v0.54) |
 | cosmos/evm | v0.7.5 (v0.7.3's atomic EVM state commits when precompiles run, the 6 v0.7.4 advisories and the 25 v0.7.5 advisories; see the upstream CHANGELOG. v0.7.5 enables the Osaka hardfork, requires every `MsgEthereumTx` to be verified by the EVM ante handler, and re-runs the ante chain in `PrepareProposal`) |
 | CometBFT | v0.39.4 |
