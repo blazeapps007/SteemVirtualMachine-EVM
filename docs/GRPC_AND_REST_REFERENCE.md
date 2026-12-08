@@ -2,7 +2,7 @@
 
 This is a complete reference of every gRPC `Query`/`Msg` service and every grpc-gateway REST
 endpoint exposed by `steemvmd`, covering both this chain's custom modules and the standard
-Cosmos SDK v0.54.4 / cosmos/evm v0.7.5 / ibc-go v11.2.0 modules it wires up. It was compiled by
+Cosmos SDK v0.54.5 / cosmos/evm v0.7.5 / ibc-go v11.2.0 modules it wires up. It was compiled by
 reading the actual `.proto` sources — this repo's own `proto/steemvm/**` for the custom modules,
 and the vendored dependency proto sources (`google.golang.org` module cache) for everything else
 — not by guessing endpoint shapes. Only modules actually present in `app/app_config.go`'s module
@@ -206,10 +206,10 @@ with the bridge. Proto source: `proto/steemvm/steemvm/v1/{query,tx}.proto`.
 
 ---
 
-## Standard Cosmos SDK v0.54.4 modules
+## Standard Cosmos SDK v0.54.5 modules
 
 Every module below is wired in `app/app_config.go`'s `appconfig.Compose(...)` module list. Proto
-sources read from the vendored `github.com/cosmos/cosmos-sdk@v0.54.4` module cache.
+sources read from the vendored `github.com/cosmos/cosmos-sdk@v0.54.5` module cache.
 
 ### auth — `cosmos.auth.v1beta1`
 

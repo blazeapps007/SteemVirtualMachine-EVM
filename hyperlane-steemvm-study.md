@@ -10,7 +10,7 @@ The real work is operational and security: who validates, which ISM guards each 
 
 Naming: in Hyperlane's docs **"SVM" means Solana's VM**. For SteemVM, follow the **EVM** guides only.
 
-The Cosmos route (native `hyperlane-cosmos` modules) is not recommended. Its `main` branch builds on Cosmos SDK v0.50.12, SteemVM is on v0.54.4, and it would need a chain upgrade.
+The Cosmos route (native `hyperlane-cosmos` modules) is not recommended. Its `main` branch builds on Cosmos SDK v0.50.12, SteemVM is on v0.54.5, and it would need a chain upgrade.
 
 ## 2. Compatibility checks
 
