@@ -53,8 +53,13 @@ import (
 // ante/cosmos.go at all. This fork needs no update for that bump.
 //
 // Re-diffed against cosmos/evm v0.7.4 and v0.7.5: ante/cosmos.go is unchanged.
-// v0.7.4's tip-cap clamp lives in vmante.NewDynamicFeeChecker, which this
-// fork calls. v0.7.5's ante-verified-sender rule is satisfied by delegating
+// v0.7.4's tip-cap clamp lives in vmante.NewDynamicFeeChecker. This fork
+// builds it only when options.DynamicFeeChecker is true, and app/ante.go
+// leaves that false (unlike upstream evmd), so Cosmos txs use the SDK default
+// fee checker and the feemarket min_gas_price floor is enforced by
+// MinGasPriceDecorator; the clamp's code path is never reached. Turning the
+// dynamic checker on changes fee checks and priority, so it would need a
+// coordinated upgrade. v0.7.5's ante-verified-sender rule is satisfied by delegating
 // Ethereum txs to evmante.NewAnteHandler (its MonoDecorator calls
 // SetAnteVerifiedSender). No msg type needs v0.7.5's DenyListMsgRouter: the
 // steembridge checks below never reject a tx, they only decide whether its

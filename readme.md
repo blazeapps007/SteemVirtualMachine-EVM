@@ -25,6 +25,12 @@ Two things make SteemVM more than a generic bridge:
 Built on **Cosmos SDK v0.54** + **CometBFT**, with **[cosmos/evm](https://github.com/cosmos/evm)**
 providing a full Ethereum execution layer (JSON-RPC, ERC-20, EIP-1559 fee market).
 
+**Documentation:** <https://docs.svmapp.com>, built from
+[blazeapps007/SvmDocs](https://github.com/blazeapps007/SvmDocs). It is the detailed
+guide for developers, validators and the protocol. A change to chain behaviour,
+parameters or operator scripts here needs the matching docs change there; see
+[docs/DOCS_SYNC.md](docs/DOCS_SYNC.md) for which page covers which part of this repo.
+
 ## Chain facts
 
 | | |
@@ -47,6 +53,7 @@ providing a full Ethereum execution layer (JSON-RPC, ERC-20, EIP-1559 fee market
 | | |
 |---|---|
 | Project site (supply, `svm.bank` reserves, solvency) | <https://svmapp.com> |
+| Documentation | <https://docs.svmapp.com> ([source](https://github.com/blazeapps007/SvmDocs)) |
 | EVM JSON-RPC | `https://evm.steemvmscan.com` |
 | EVM JSON-RPC WebSocket | `wss://evm-ws.steemvmscan.com` |
 | CometBFT RPC | `https://rpc.steemvmscan.com` |
@@ -199,7 +206,7 @@ make install
 
 This runs `go mod verify` and installs `steemvmd` to `$GOPATH/bin`, stamping the
 version, commit, and app name via ldflags. The version comes from the
-Makefile's `VERSION` (currently `0.0.8`), not from git, so every validator's
+Makefile's `VERSION` (currently `0.0.9`), not from git, so every validator's
 build reports the same string. Check it:
 
 ```sh
@@ -278,6 +285,7 @@ published separately, tagged with the same version.
 
 ## Learn more
 
+- [SteemVM documentation](https://docs.svmapp.com) ([source: blazeapps007/SvmDocs](https://github.com/blazeapps007/SvmDocs))
 - [Cosmos SDK docs](https://docs.cosmos.network)
 - [cosmos/evm](https://github.com/cosmos/evm) — the EVM execution layer
 - [CometBFT docs](https://docs.cometbft.com)

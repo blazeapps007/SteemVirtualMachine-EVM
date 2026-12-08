@@ -74,7 +74,7 @@ KEYRING="${KEYRING:-}"
 NODE_RPC="${NODE_RPC:-http://127.0.0.1:26657}"    # this node's CometBFT RPC (published on localhost)
 PUBLIC_RPC="${PUBLIC_RPC:-https://rpc.steemvmscan.com}"
 PUBLIC_TX_NODE="${PUBLIC_TX_NODE:-https://rpc.steemvmscan.com:443}"
-SLASH_WINDOW="${SLASH_WINDOW:-100800}"    # x/oracle slash_window (governance proposal 1; genesis was 14400)
+SLASH_WINDOW="${SLASH_WINDOW:-auto}"      # x/oracle slash_window; auto: 14400 once v0.0.9 has run, else 100800 (proposal 1). x/oracle has no params query.
 MIN_WINDOW_LEFT="${MIN_WINDOW_LEFT:-1200}" # don't unjail with fewer blocks than this left in the window
 CURSOR_MARGIN="${CURSOR_MARGIN:-20}"      # Steem blocks behind LIB to put the cursor
 MAX_HOLDBACK="${MAX_HOLDBACK:-2400}"      # keep the cursor back for pending bridge events at most this far (~2 h)
@@ -228,6 +228,12 @@ if [ $rc -ne 0 ] && [ "$CHECK" = 0 ]; then
 fi
 NODE_OK=$rc
 if [ $NODE_OK -eq 0 ]; then ok "node synced at height $H."; else warn "node is NOT healthy (height ${H:-?}, network $(public_height))."; fi
+if [ "$SLASH_WINDOW" = auto ]; then
+  # v0.0.9's upgrade handler restores the 14400-block window that proposal 1
+  # had raised to 100800. `q upgrade applied` prints {} until that upgrade ran.
+  applied="$(node query upgrade applied v0.0.9 --output json 2>/dev/null | tr -d '[:space:]' || true)"
+  if [ -n "$applied" ] && [ "$applied" != "{}" ]; then SLASH_WINDOW=14400; else SLASH_WINDOW=100800; fi
+fi
 
 # ── 2. validator ───────────────────────────────────────────────────────────
 CONS_KEY="$(node comet show-validator --home "$HOME_DIR" 2>/dev/null | jq -r '.key // empty' 2>/dev/null || true)"

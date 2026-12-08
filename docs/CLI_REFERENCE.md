@@ -199,7 +199,7 @@ Gov-only (no direct signer): `update-params-proposal`, `set-send-enabled-proposa
 ### 2.3 `staking`
 
 **Chain-specific gate:** `create-validator` and `edit-validator` pass through the gated staking
-`MsgServer` in `app/stakinggate`, on every route (direct tx, authz, ICA, the EVM precompile). Unless `steembridge`'s `name_service_enabled` param is off, `MsgCreateValidator` is
+`MsgServer` in `app/stakinggate`, on every route (direct tx, ICA, governance, the EVM staking precompile); authz can't carry these two messages at all (the ante authz limiter refuses them in `MsgGrant` and `MsgExec`). Unless `steembridge`'s `name_service_enabled` param is off, `MsgCreateValidator` is
 rejected unless the validator's `moniker` is an **ACTIVE** name-service link (`confirm-name`
 already run) owned by that exact operator account. (Before v0.0.9, `Description.details` also had
 to embed all three Steem keys as `owner=STM...;active=STM...;posting=STM...`; from v0.0.9 it is
@@ -502,11 +502,11 @@ sign, multisign if needed, broadcast).
 
 | Message | Signer | Fee-exempt? | Gate |
 |---|---|---|---|
-| `steembridge attest-deposit` | bonded validator (account addr) | Yes, capped ~100/validator/block | Rejected if not bonded, wrong gateway/asset/amount, or cap exhausted |
+| `steembridge attest-deposit` | bonded validator (account addr) | Yes, capped ~100/validator/block; past the cap the tx is not rejected, it pays the normal fee | Rejected if not bonded or wrong gateway/asset/amount |
 | `steembridge attest-withdrawal-payout` | bonded validator (account addr) | Yes, same shared cap | Same as above |
 | `steembridge submit-name-registration` | bonded validator (account addr) | Yes, same shared cap | Same as above; also requires `name_service_enabled` |
 | `steembridge confirm-name` | the registration's derived destination address | Yes, capped per confirmer/block | Must be an AWAITING registration destined to this exact signer |
-| `steembridge bridge-out` | any account | No | Requires `bridge_out_enabled`, amount within min/max bounds, destination not `svm.bank`, memo ≤ 256 bytes without control characters, and total bridged out of the asset ≤ total bridged in |
+| `steembridge bridge-out` | any account | No | Requires `bridge_out_enabled`, amount ≥ `minimum_bridge_amount` (`maximum_bridge_amount` applies to deposits only), destination not `svm.bank`, memo ≤ 256 bytes without control characters, and total bridged out of the asset ≤ total bridged in |
 | `oracledata aggregate-exchange-rate-prevote` / `-vote` | bonded validator (**account** addr, not valoper) | No | Bonded-validator-only at the message level; wrong reveal window/hash rejected |
 | `staking create-validator` / `edit-validator` | account submitting the msg | No | Steem identity gate (§2.3) unless `name_service_enabled` is off; genesis validators exempt |
 | Everything else in this document | per-module normal rules | No | Standard SDK/IBC/EVM authorization |

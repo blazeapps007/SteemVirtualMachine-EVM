@@ -6,6 +6,10 @@ config from the templates in this directory (`app.toml.example`,
 `config.toml.example`) and, the first time it starts on an empty node home,
 copies in `client.toml`/`genesis.json` (an existing home keeps its own copies).
 
+The same guide, with more detail on the oracle, slashing and upgrades, is on the
+documentation site: <https://docs.svmapp.com/validate> (source:
+[blazeapps007/SvmDocs](https://github.com/blazeapps007/SvmDocs)).
+
 > **New node?** Mainnet (`SteemVM-Manaslu-81630`) was launched from genesis on
 > release v0.0.8, so one binary replays every block: a new node can replay from
 > the `genesis.json` in this directory (`docker compose up` handles it), or
@@ -159,10 +163,12 @@ moniker = "blazed007"
 This is only the node's cosmetic P2P label (shown in RPC `/status` and to peers).
 It is **not verified** and is **not** your on-chain validator identity — that is
 the separate `moniker` you set in `validator.json` (step 8), which *must* be your
-Steem username and *is* verified. Edit it in `Instructions/config.toml`, **not**
-the copy inside the container: the compose setup re-copies the files from
-`Instructions/` into the node home on **every** start, so an in-container edit is
-wiped on the next restart.
+Steem username and *is* verified. Set it in `Instructions/config.toml` **before
+the first start**: the compose setup copies `app.toml`, `config.toml` and
+`client.toml` from `Instructions/` into the node home only when it initializes
+an empty home. After that the node reads its own copy, `~/.steemvm/config/config.toml`
+on the host; to change the moniker later, edit that file and restart the node
+(`docker compose restart steemvm`).
 
 ### Then start the node
 
@@ -562,7 +568,8 @@ step 4). The oracle just needs that key exported into its own environment.
    ```
 
 The oracle reaches your node at `http://steemvm:26657` over the compose network,
-polls Steem's **last irreversible block** every minute, scans transfers to and
+polls Steem's **last irreversible block** every 15 seconds by default
+(`ORACLE_POLL_INTERVAL`), scans transfers to and
 from the gateway account, and broadcasts the matching deposit, payout and
 name-registration attestations automatically (fee-exempt for bonded
 validators). Its scan cursor and signer state persist in the `oracle-data`
@@ -1061,7 +1068,8 @@ the halt as you can manage.
   get attested.
 - **Validator jailed with `oracle_slash` / `bridge_duty_floor` or `price_duty_floor`**:
   the oracle missed every bridge event (or every price period) in an x/oracle
-  slash window (100,800 blocks, ~7 days). Fix the oracle and unjail in one go, and let
+  slash window (14,400 blocks, ~1 day, from the v0.0.9 upgrade;
+  100,800 blocks, ~7 days, before it). Fix the oracle and unjail in one go, and let
   cron keep it that way:
 
   ```sh

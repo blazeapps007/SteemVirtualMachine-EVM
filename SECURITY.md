@@ -82,15 +82,16 @@ doesn't belong to the validator's verified Steem account, or if it is also an ow
 
 ## govulncheck
 
-CI runs `govulncheck` as a separate, non-blocking job. Open findings at v0.0.8:
+CI runs `govulncheck` as a separate, non-blocking job. Status at v0.0.9:
 
 | Finding | Status |
 |---|---|
-| `klauspost/compress` GO-2026-6865 | Fixed upstream in v1.20.2; pending a dependency bump |
-| `crypto/x509` GO-2026-6809 | Fixed in Go 1.26.10; pending a toolchain bump |
-| `x/crypto/openpgp` GO-2026-5932 | Newer `x/crypto` pseudo-version available; pending a bump |
+| `crypto/x509` GO-2026-6809, `net/http` GO-2026-6859 | Fixed in v0.0.9 (Go 1.26.11) |
+| `klauspost/compress` GO-2026-6865 | Fixed in v0.0.9 (v1.20.5) |
+| `golang.org/x/crypto` GO-2026-5932 | Fixed in v0.0.9 (`x/crypto` v0.60.0), except the deprecated `x/crypto/openpgp` module, which has no fix. Only key armor import/export uses it |
+| `gorilla/websocket` GO-2026-6278 | Fixed only in an untagged upstream commit; open |
 | `pion/dtls` v2 GO-2026-4479 | No fix upstream |
-| `cosmos/evm` GO-2025-3684 | Believed a false positive: v0.7.3 reverts precompile state atomically (`RunNativeAction`), and both custom precompiles use it |
+| `cosmos/evm` GO-2025-3684 | Believed a false positive: cosmos/evm reverts precompile state atomically (`RunNativeAction`), and both custom precompiles use it |
 
 Dependency bumps that touch the state machine ship as a coordinated release, not a patch rebuild.
 

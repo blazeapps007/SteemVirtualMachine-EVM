@@ -160,7 +160,7 @@ The commit-reveal price-feed module (STEEM/USD, SBD/USD, STEEM/SBD, STEEM/FEED).
 | RPC | REST path | Description |
 |---|---|---|
 | `Params` | `/steemvm/oracle/data/v1/params` | Vote period, vote threshold, reward/miss bands, whitelisted pairs. |
-| `ExchangeRate` | `/steemvm/oracle/data/v1/exchange_rate/{pair}` | The finalized power-weighted-median rate for a single pair (e.g. `STEEM/USD_External`). |
+| `ExchangeRate` | `/steemvm/oracle/data/v1/exchange_rate/{pair}` | The finalized power-weighted-median rate for a single pair (e.g. `STEEM/USD_External`). Over REST only a pair without a `/` works (`Price_Feed`): the gateway answers `Not Implemented` for `STEEM/USD_External` even URL-encoded, so read those from `exchange_rates`, or call `ExchangeRate` over gRPC. |
 | `ExchangeRates` | `/steemvm/oracle/data/v1/exchange_rates` | All finalized rates. |
 | `AggregatePrevote` | `/steemvm/oracle/data/v1/aggregate_prevote/{validator}` | A validator's currently-stored commit hash (not yet revealed). |
 | `AggregateVote` | `/steemvm/oracle/data/v1/aggregate_vote/{validator}` | A validator's currently-revealed vote (all pairs). |
