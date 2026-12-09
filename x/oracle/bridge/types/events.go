@@ -30,6 +30,9 @@ const (
 	// deliberately accepts).
 	EventTypeWithdrawalPayoutAttestedAfterRefund = "withdrawal_payout_attested_after_refund"
 	EventTypeParametersUpdated                   = "parameters_updated"
+	// EventTypeBurnAddressSwept is emitted by the EndBlock black-hole sweep when it
+	// moves what the public burn address (0x…dEaD) holds into STEEMBLACKHOLE.
+	EventTypeBurnAddressSwept = "burn_address_swept"
 
 	EventTypeNameRegistrationCreated     = "name_registration_created"
 	EventTypeNameRegistrationConfirmed   = "name_registration_confirmed"

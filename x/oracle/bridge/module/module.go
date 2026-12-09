@@ -158,6 +158,7 @@ func (am AppModule) EndBlock(ctx context.Context) error {
 		return err
 	}
 	// STEEMBLACKHOLE sweep: destroy everything that landed in the black hole this
-	// block (bridge-out net, fee-split 25% burn, stray sends). The app's sole burn.
+	// block (bridge-out net, fee-split 25% burn) plus whatever the public burn
+	// address 0x…dEaD holds.
 	return am.keeper.SweepBlackHole(ctx)
 }

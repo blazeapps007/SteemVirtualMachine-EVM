@@ -90,7 +90,8 @@ Both return the same JSON shape (field names match the proto, gogoproto `customt
   staking reward), plus the genesis allocation and automatic withdrawal refunds.
 - **Burned** counts only bridge-outs, at their net amount.
 - **Bank supply** also falls with every other burn: slashed stake (downtime, double-sign and
-  x/oracle duty slashes) and the 25% share of ordinary tx fees. Those coins never leave Steem's
+  x/oracle duty slashes), the 25% share of ordinary tx fees, and (from v0.0.9) coins sent to the
+  burn address `0x000000000000000000000000000000000000dEaD`. Those coins never leave Steem's
   `svm.bank`, so supply is at most `net_outstanding` and the gateway stays fully backed.
 
 On 2026-11-17 the gap was about 104 STEEM: two x/oracle slashes (4.3 + 98.818 STEEM) and about

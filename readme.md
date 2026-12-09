@@ -82,6 +82,11 @@ validator multisig, and then attest the payout. A withdrawal nobody pays within
 ~3.5 days is refunded automatically. The chain never lets more of an asset be
 bridged out than was bridged in.
 
+To burn STEEM, send it to `0x000000000000000000000000000000000000dEaD`
+(`steem1qqqqqqqqqqqqqqqqqqqqqqqqqqqqph4drjc8dh`): from v0.0.9 the chain burns
+that address's balance at the end of every block. The `steemblackhole` module
+account itself can't receive transfers.
+
 **Name service** — a Steem user sends `0.001 STEEM` with the memo
 `svm-register <address>` to link their username to that address. Validators
 attest it; the address owner then confirms, proving control. Re-linking is
