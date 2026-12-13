@@ -82,7 +82,9 @@ KEYRING="${KEYRING:-}"
 GAS_PRICES="${GAS_PRICES:-1000000000asteem}"
 VALIDATOR_KEY="${VALIDATOR_KEY:-}"
 ORACLE_PROFILE="${ORACLE_PROFILE:-}"
-BLOCK_SECONDS=6
+# Average block time in tenths of a second (mainnet measured 6.58-6.61 s,
+# December 2026). Only used for the printed ETA.
+BLOCK_TENTHS=66
 
 NODE_IPS="${NODE_IPS:-57.131.13.43 45.151.123.214 62.169.19.142}"
 STATESYNC_RPCS="${STATESYNC_RPCS:-https://rpc.steemvmscan.com:443}"
@@ -189,7 +191,7 @@ genesis_of() {
 TARGET_CHAIN="$(genesis_of Instructions/genesis.json || true)"
 
 # eta <blocks>: rough wall-clock time for that many blocks.
-eta() { local s=$(( $1 * BLOCK_SECONDS )); printf '~%dh%02dm' $(( s / 3600 )) $(( s % 3600 / 60 )); }
+eta() { local s=$(( $1 * BLOCK_TENTHS / 10 )); printf '~%dh%02dm' $(( s / 3600 )) $(( s % 3600 / 60 )); }
 
 # Prints the upgrade schedule from a `query upgrade plan -o json` answer and
 # the latest height; sets PLAN_NAME / PLAN_HEIGHT.
@@ -347,7 +349,7 @@ if [ "$MODE" = "bare-metal" ]; then
   log "The node runs steemvmd $RUNNING_VER."
 
   # Which version to stage: halted at a height > scheduled plan > --stage.
-  HALT_NAME="$(json_str name < "$QHOME/data/upgrade-info.json" 2>/dev/null || true)"
+  HALT_NAME="$(json_str name 2>/dev/null < "$QHOME/data/upgrade-info.json" || true)"
   HALTED=0
   if [ "$DIRECT" = "0" ] && [ -n "$HALT_NAME" ] && valid_name "$HALT_NAME" \
      && [ "$(readlink -f "$CV/current")" != "$(readlink -f "$CV/upgrades/$HALT_NAME" 2>/dev/null || echo none)" ]; then
@@ -374,10 +376,25 @@ if [ "$MODE" = "bare-metal" ]; then
   trap 'rm -rf "$BUILD_DIR"' EXIT
   ORIG_REF="$(git symbolic-ref -q --short HEAD || git rev-parse HEAD)"
 
+  # source_commit vX.Y.Z: the commit build_version would build (empty if unknown).
+  source_commit() {
+    local name="$1"
+    if [ "$(makefile_version)" = "${name#v}" ]; then git rev-parse HEAD
+    else git rev-parse -q --verify "$name^{commit}" 2>/dev/null \
+      || git rev-parse -q --verify "origin/release/$name^{commit}" 2>/dev/null || true; fi
+  }
+  # Every build of a release reports the same `version`, so a staged binary is
+  # identified by the commit `make install` stamps into it.
+  staged_commit() { "$1" version --long 2>/dev/null | sed -n 's/^commit: *//p' | head -1; }
+
   # build_version vX.Y.Z -> $BUILD_DIR/<name>/steemvmd, from the matching source.
   build_version() {
     local name="$1" ver="${1#v}"
-    if [ "$(makefile_version)" != "$ver" ]; then
+    if [ "$(makefile_version)" = "$ver" ]; then
+      # The stamped commit would not show local edits to the source.
+      [ -z "$(git status --porcelain --untracked-files=no -- '*.go' go.mod go.sum Makefile proto)" ] \
+        || die "this checkout has local changes to the Go source — building $name from it would not be the release. Stash them and re-run."
+    else
       [ -z "$(git status --porcelain --untracked-files=no)" ] || die "building $name needs its source, but this checkout ($(makefile_version)) has local changes. Stash them and re-run."
       log "Checking out the $name source…"
       git fetch -q origin "+refs/tags/$name:refs/tags/$name" 2>/dev/null || true
@@ -406,8 +423,10 @@ if [ "$MODE" = "bare-metal" ]; then
       continue
     fi
     DEST="$CV/upgrades/$name/bin"
-    if [ -x "$DEST/steemvmd" ] && [ "$("$DEST/steemvmd" version 2>/dev/null)" = "$ver" ] && [ "$name" != "$STAGE_REQ" ]; then
-      ok "$name is already staged ($DEST/steemvmd). Re-run with --stage $name to rebuild it."
+    want_commit="$(source_commit "$name")"
+    if [ -x "$DEST/steemvmd" ] && [ "$("$DEST/steemvmd" version 2>/dev/null)" = "$ver" ] && [ "$name" != "$STAGE_REQ" ] \
+       && [ -n "$want_commit" ] && [ "$(staged_commit "$DEST/steemvmd")" = "$want_commit" ]; then
+      ok "$name is already staged from ${want_commit:0:7} ($DEST/steemvmd). Re-run with --stage $name to rebuild it."
     else
       build_version "$name"
       mkdir -p "$DEST"
@@ -483,6 +502,8 @@ NODE_STATE="$(home_sh "$NODE_IMAGE" '
   H="$1"; CV="$H/cosmovisor"
   echo "CURRENT=$(readlink "$CV/current" 2>/dev/null)"
   echo "CURRENT_VERSION=$("$CV/current/bin/steemvmd" version 2>/dev/null)"
+  echo "CURRENT_SHA=$(sha256sum < "$CV/current/bin/steemvmd" 2>/dev/null | cut -d" " -f1)"
+  echo "SLOTS=$(ls "$CV/upgrades" 2>/dev/null | tr "\n" " ")"
   [ -f "$H/data/upgrade-info.json" ] && echo "HALT_INFO=$(tr -d "\n" < "$H/data/upgrade-info.json")"
   [ -f "$H/config/priv_validator_key.json" ] && echo "HAS_KEY=1"
   true' "$HOME_DIR" 2>/dev/null)" || die "could not read the node home through '$CONTAINER' — is the container healthy? Nothing was changed."
@@ -543,9 +564,11 @@ stage_docker() {
       echo "already staged (identical binary)"
     else
       # copy, then rename over: a running binary cannot be overwritten in place
+      [ -f "$d/steemvmd" ] && echo "replacing a different build (sha256 $(sha256sum < "$d/steemvmd" | cut -c1-12)…)"
       cp /root/go/bin/steemvmd "$d/.steemvmd.new" && chmod +x "$d/.steemvmd.new" && mv -f "$d/.steemvmd.new" "$d/steemvmd"
       echo "staged"
-    fi' "$ver" "$HOME_DIR" "$name" || die "staging $name failed — nothing else was touched."
+    fi
+    echo "sha256 $(sha256sum < "$d/steemvmd" | cut -d" " -f1)"' "$ver" "$HOME_DIR" "$name" || die "staging $name failed — nothing else was touched."
   # Run it where it will run: in the node's own image (same OS and libraries).
   local got
   got="$(home_sh "$NODE_IMAGE" '"$1/cosmovisor/upgrades/$2/bin/steemvmd" version' "$HOME_DIR" "$name" 2>&1 || true)"
@@ -582,6 +605,35 @@ if [ "$RESYNC" != "1" ]; then
     fi
     stage_docker "$name"
   done
+
+  # A slot staged earlier for a version newer than the running one (e.g. with
+  # --stage before the proposal passed) may hold an older build of that
+  # version: every build reports the same `version`. Re-check it against the
+  # published image now, before the chain has a plan. Not fatal.
+  for name in $(state SLOTS); do
+    valid_name "$name" || continue
+    [ -n "$RUNNING_VER" ] && [ "${name#v}" != "$RUNNING_VER" ] || continue
+    [ "$(printf '%s\n%s\n' "$RUNNING_VER" "${name#v}" | sort -V | tail -1)" = "${name#v}" ] || continue
+    [ "$CURRENT" != "upgrades/$name" ] || continue
+    printf '%s\n' "${NAMES[@]+"${NAMES[@]}"}" | grep -qx "$name" && continue
+    log "Found an earlier stage of $name (no plan for it on chain yet) — checking it against the published build."
+    ( stage_docker "$name" ) || warn "could not re-check the staged $name — run ./update.sh again once the proposal passes."
+    NAMES+=("$name")
+  done
+
+  # The binary cosmovisor runs from an upgrade slot must be the published build
+  # of that version. A different build that took over at the upgrade height
+  # computes a different state (AppHash mismatch) and must be resynced.
+  if [ "$HALTED" = "0" ] && [ "${CURRENT#upgrades/}" != "$CURRENT" ] && valid_name "${CURRENT#upgrades/}"; then
+    cur_img="$IMAGE_REPO:${CURRENT#upgrades/}"
+    if docker pull -q "$cur_img" >/dev/null 2>&1; then
+      pub_sha="$(docker run --rm --entrypoint sh "$cur_img" -c 'sha256sum < /root/go/bin/steemvmd | cut -d" " -f1' 2>/dev/null || true)"
+      if [ -n "$pub_sha" ] && [ "$pub_sha" != "$(state CURRENT_SHA)" ]; then
+        warn "cosmovisor runs a build of ${CURRENT#upgrades/} (sha256 $(state CURRENT_SHA | cut -c1-12)…) that is not the published one ($cur_img, sha256 ${pub_sha:0:12}…)."
+        warn "if the node stopped with an AppHash / 'wrong Block.Header' error, run: ./update.sh --resync"
+      fi
+    fi
+  fi
 
   if [ "$HALTED" = "1" ]; then
     point_current "$HALT_NAME"
