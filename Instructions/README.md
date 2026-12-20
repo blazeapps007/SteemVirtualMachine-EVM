@@ -197,7 +197,8 @@ curl -s http://localhost:26657/status | grep catching_up
 ```
 
 Wait until it reports `"catching_up": false`. You can also watch the block
-height climb in the logs (`docker compose logs -f`).
+height climb in the logs (`docker compose logs -f`). Docker keeps at most 20 MB of
+logs per container (`x-logging` in `docker-compose.yml`).
 
 > **Serving snapshots (for state-sync).** So that *future* validators can
 > state-sync, nodes need to produce snapshots. `Instructions/app.toml` ships with

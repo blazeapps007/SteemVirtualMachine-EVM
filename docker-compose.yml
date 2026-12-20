@@ -1,3 +1,10 @@
+# Container logs: at most 20 MB per container (2 files of 10 MB, oldest dropped
+# first), so 40 MB for the node and its oracle. Docker applies a change here only
+# when it recreates the container: docker compose up -d steemvm
+x-logging: &logging
+  driver: json-file
+  options: { max-size: "10m", max-file: "2" }
+
 services:
   steemvm:
     # Pre-built image (see Dockerfile) — no more `make install` inside the
@@ -26,6 +33,7 @@ services:
       context: .
       dockerfile: Dockerfile
     container_name: steemvm-node
+    logging: *logging
     working_dir: /workspace
     restart: unless-stopped
     environment:
@@ -97,6 +105,7 @@ services:
       context: .
       dockerfile: oracle/go/Dockerfile
     container_name: steemvm-oracle-go
+    logging: *logging
     depends_on:
       - steemvm
     restart: unless-stopped
@@ -114,6 +123,7 @@ services:
       context: ./oracle
       dockerfile: python/Dockerfile
     container_name: steemvm-oracle-python
+    logging: *logging
     depends_on:
       - steemvm
     restart: unless-stopped
@@ -131,6 +141,7 @@ services:
       context: ./oracle
       dockerfile: js/Dockerfile
     container_name: steemvm-oracle-js
+    logging: *logging
     depends_on:
       - steemvm
     restart: unless-stopped
