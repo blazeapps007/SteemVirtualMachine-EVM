@@ -7,14 +7,17 @@
 #   1. PEERS_RPC (the public SteemVM-Manaslu-81630 RPC): its own node (/status) and every
 #      node it is connected to (/net_info) — so validators that join later are
 #      picked up without editing this script;
-#   2. NODE_IPS + KNOWN_PEERS, the standing list (used even when PEERS_RPC is
+#   2. the nodes this node is connected to now (its own /net_info) and, only if
+#      PEERS_RPC is down, the entries config.toml already has, so an outage
+#      doesn't shrink a good list to the standing one;
+#   3. NODE_IPS + KNOWN_PEERS, the standing list (used even when PEERS_RPC is
 #      down). Each IP's node ID comes from, in order: that IP's own RPC (only
 #      if public), this node's /net_info, the entry config.toml already has
 #      for it (node IDs survive resets — node_key.json is kept), KNOWN_PEERS.
-# A candidate is kept only if its p2p port answers from here: a node behind
+# A candidate is kept only if its p2p port answers from here (3 tries): a node behind
 # NAT (a home connection, a local-only machine) can't be dialled, so it is left
-# out. Skipped too: this node (by node ID and by IP), private addresses,
-# EXCLUDE_IPS, and duplicates (by node ID and by IP).
+# out. Skipped too: this node (by node ID, also while it is stopped, and by IP),
+# private addresses, EXCLUDE_IPS, and duplicates (by node ID and by IP).
 #
 # Patches $STEEMVM_HOME/config/config.toml (and the Instructions/config.toml
 # cache). Called from update.sh as one step of a full update; standalone, add
@@ -138,13 +141,33 @@ id_from_known() {
 private_ip() {
   case "$1" in
     10.*|127.*|0.*|192.168.*|169.254.*|172.1[6-9].*|172.2[0-9].*|172.3[01].*) return 0 ;;
+    100.6[4-9].*|100.[7-9][0-9].*|100.1[01][0-9].*|100.12[0-7].*) return 0 ;;   # carrier-grade NAT
   esac
   return 1
 }
 
-# p2p_open <ip> <port>: the p2p port accepts a TCP connection from here.
+# p2p_open <ip> <port>: the p2p port accepts a TCP connection from here. Three
+# tries, so one lost connection doesn't drop a good peer.
 # (A subshell, so a timed-out attempt doesn't print "Terminated".)
-p2p_open() { ( timeout 6 bash -c "exec 3<>/dev/tcp/$1/$2" ) 2>/dev/null; }
+p2p_open() {
+  local try
+  for try in 1 2 3; do
+    ( timeout 5 bash -c "exec 3<>/dev/tcp/$1/$2" ) 2>/dev/null && return 0
+    [ "$try" = 3 ] || sleep 1
+  done
+  return 1
+}
+
+# self_id_from_key: this node's ID from its node_key.json (the first 20 bytes
+# of the SHA-256 of its public key), so it is known while the node is stopped.
+self_id_from_key() {
+  local f="$STEEMVM_HOME/config/node_key.json" id
+  [ -r "$f" ] || return 1
+  id="$(jq -r '.priv_key.value // empty' "$f" 2>/dev/null | base64 -d 2>/dev/null | tail -c 32 | sha256sum | cut -c1-40)"
+  # The hash of nothing: the key could not be read.
+  [ "$id" != "e3b0c44298fc1c149afbf4c8996fb92427ae41e4" ] || return 1
+  printf '%s' "$id"
+}
 
 # public_addr <listen_addr> <remote_ip>: a node advertising 0.0.0.0 (or a
 # private address) is dialled at the address it connects from.
@@ -164,25 +187,36 @@ else
   SELF_IP=""
 fi
 SELF_ID="$(curl -fsS --max-time 5 "${LOCAL_RPC%/}/status" 2>/dev/null | jq -r '.result.node_info.id // empty' 2>/dev/null || true)"
+[ -n "$SELF_ID" ] || SELF_ID="$(self_id_from_key || true)"
 [ -n "$SELF_ID" ] && ok "This node's ID: $SELF_ID (excluded too)"
 
 # ── candidates: "id ip:port source" lines ───────────────────────────────────
 CANDIDATES=""
 add_candidate() { CANDIDATES="${CANDIDATES}$1 $2 $3"$'\n'; }
 
+# add_net_info <net_info JSON> <source>
+add_net_info() {
+  local pid plisten pip
+  while read -r pid plisten pip; do
+    [ -n "$pid" ] || continue
+    add_candidate "$pid" "$(public_addr "$plisten" "$pip")" "$2"
+  done < <(printf '%s' "$1" | jq -r '.result.peers[]? | "\(.node_info.id) \(.node_info.listen_addr) \(.remote_ip)"' 2>/dev/null || true)
+}
+
+PEERS_RPC_OK=0
 if [ -n "$PEERS_RPC" ]; then
   if STATUS="$(curl -fsS --max-time 10 "${PEERS_RPC%/}/status" 2>/dev/null)"; then
     sid="$(printf '%s' "$STATUS" | jq -r '.result.node_info.id // empty')"
     shost="$(printf '%s' "$PEERS_RPC" | sed -E 's#^[a-zA-Z]+://##; s#[:/].*##')"
     saddr="$(public_addr "$(printf '%s' "$STATUS" | jq -r '.result.node_info.listen_addr // empty')" "$shost")"
     [ -n "$sid" ] && add_candidate "$sid" "$saddr" "$PEERS_RPC"
-    NET_INFO="$(curl -fsS --max-time 10 "${PEERS_RPC%/}/net_info" 2>/dev/null || true)"
-    while read -r pid plisten pip; do
-      [ -n "$pid" ] && add_candidate "$pid" "$(public_addr "$plisten" "$pip")" "$PEERS_RPC/net_info"
-    done < <(printf '%s' "$NET_INFO" | jq -r '.result.peers[]? | "\(.node_info.id) \(.node_info.listen_addr) \(.remote_ip)"' 2>/dev/null || true)
-  else
-    warn "$PEERS_RPC is unreachable — using the standing list only."
+    if NET_INFO="$(curl -fsS --max-time 10 "${PEERS_RPC%/}/net_info" 2>/dev/null)"; then
+      PEERS_RPC_OK=1
+      add_net_info "$NET_INFO" "$PEERS_RPC/net_info"
+    fi
   fi
+  [ "$PEERS_RPC_OK" = "1" ] || warn "$PEERS_RPC is unreachable — using this node's own peers, config.toml and the standing list."
+  add_net_info "$LOCAL_NET_INFO" "connected to this node now"
 fi
 
 for ip in $NODE_IPS; do
@@ -197,13 +231,23 @@ for ip in $NODE_IPS; do
   add_candidate "$id" "${ip}:${P2P_PORT}" "$src"
 done
 
+if [ -n "$PEERS_RPC" ] && [ "$PEERS_RPC_OK" = "0" ]; then
+  while IFS=@ read -r id addr; do
+    [ -n "$id" ] && [ -n "$addr" ] || continue
+    add_candidate "$id" "$addr" "kept from config.toml"
+  done <<< "$EXISTING_PEERS"
+fi
+
 # ── filter ───────────────────────────────────────────────────────────────────
-PEER_LIST="" SEEN_IDS=" " SEEN_IPS=" "
+PEER_LIST="" SEEN_IDS=" " SEEN_IPS=" " SEEN_ADDRS=" "
 while read -r id addr src; do
   [ -n "$id" ] || continue
   ip="${addr%:*}" port="${addr##*:}"
+  # Listed already, or this exact address was tried. Another address of a node
+  # that didn't answer is still tried.
   case "$SEEN_IDS" in *" $id "*) continue ;; esac
-  SEEN_IDS="$SEEN_IDS$id "
+  case "$SEEN_ADDRS" in *" $id@$addr "*) continue ;; esac
+  SEEN_ADDRS="$SEEN_ADDRS$id@$addr "
   if [ "$id" = "$SELF_ID" ] || { [ -n "$SELF_IP" ] && [ "$ip" = "$SELF_IP" ]; }; then
     log "skipping $id@$addr (this node)"; continue
   fi
@@ -214,7 +258,7 @@ while read -r id addr src; do
     warn "skipping $id@$addr ($src): its p2p port doesn't answer from here (behind NAT, or down)"
     continue
   fi
-  SEEN_IPS="$SEEN_IPS$ip "
+  SEEN_IPS="$SEEN_IPS$ip " SEEN_IDS="$SEEN_IDS$id "
   ok "$id@$addr ($src)"
   PEER_LIST="${PEER_LIST:+$PEER_LIST,}${id}@${addr}"
 done <<< "$CANDIDATES"
