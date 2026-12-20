@@ -10,19 +10,17 @@ The same guide, with more detail on the oracle, slashing and upgrades, is on the
 documentation site: <https://docs.svmapp.com/validate> (source:
 [blazeapps007/SvmDocs](https://github.com/blazeapps007/SvmDocs)).
 
-> **New node?** Mainnet (`SteemVM-Manaslu-81630`) was launched from genesis on
-> release v0.0.8, so one binary replays every block: a new node can replay from
-> the `genesis.json` in this directory (`docker compose up` handles it), or
-> state-sync from a recent snapshot (what `new-validator.sh` does once the chain
-> is old enough).
+> **New node?** Mainnet (`SteemVM-Manaslu-81630`) launched on release v0.0.8 and
+> upgraded to v0.0.9 at block 595,320. One binary can't replay both sides of an
+> upgrade, so a new node state-syncs from a recent snapshot on v0.0.9.
+> `new-validator.sh` does this for you; section 2 covers a manual setup.
 
 > **Read this first — validators must have a Steem identity.** SteemVM does not
 > let anonymous validators join. To create a validator you must prove you own a
 > Steem account by linking it to your chain address through the name service.
 > Concretely, your validator's **moniker must be your Steem username**, and that
 > username must have an **ACTIVE** name link pointing at **your validator key's
-> address**. Until the v0.0.9 upgrade height, your `details` field must also carry
-> your `owner`/`active`/`posting` public keys; from v0.0.9 `details` is free text.
+> address**. Since v0.0.9 your `details` field is free text.
 > Steps 5 and 6 below do the linking; `create-validator` (step 9) is rejected
 > until they are done.
 
@@ -146,9 +144,11 @@ If either command fails, install [Docker Desktop](https://docs.docker.com/get-do
 
 ## 2. Start the node
 
-A new node replays from the `genesis.json` in this directory — no state-sync
-needed. Optionally set your moniker first (below), then start with
-`docker compose up -d` (step 3).
+A new node must state-sync: replaying from genesis stops, because the chain has
+been through an upgrade. Before the first start, copy
+`Instructions/config.toml.example` to `Instructions/config.toml` and fill in its
+`[statesync]` section (steps 2 and 3 of "Faster resync via state-sync" in
+Troubleshooting). Optionally set your moniker in the same file, then start the node.
 
 ### (Optional) set your node moniker
 
@@ -179,10 +179,10 @@ docker compose up -d
 docker compose logs -f
 ```
 
-The first start pulls the published `steemblazer/steemvmd:v0.0.8` image (if it
+The first start pulls the published `steemblazer/steemvmd:v0.0.9` image (if it
 can't be pulled, compose builds it once from the repo-root `Dockerfile`). Once
-the image is ready the node replays from genesis and follows the chain via
-normal block sync. On a young chain this is quick. The node's home — keys,
+the image is ready the node restores a recent snapshot and follows the chain via
+normal block sync. The node's home — keys,
 config and chain data — is your host's `~/.steemvm` (override with
 `STEEMVM_HOME`), bind-mounted into the container. The oracle client is a
 separate service you start later with a Compose profile (section 10); it does
@@ -949,9 +949,9 @@ secp256k1 bindings are cgo-based, so the binary can't be cross-compiled).
 From the repository root:
 
 ```sh
-git checkout release/v0.0.8
+git checkout release/v0.0.9
 make install
-steemvmd version     # prints 0.0.8
+steemvmd version     # prints 0.0.9
 ```
 
 This installs `steemvmd` to `$GOBIN` (or `$GOPATH/bin` if `GOBIN` is unset) —
@@ -1157,10 +1157,11 @@ the halt as you can manage.
 **Faster resync via state-sync**
 
 `./reset.sh` does all of this for you; the steps below are the manual
-equivalent. A full replay from genesis gets slower as the chain grows. Once the chain is past its
+equivalent. Mainnet can't be replayed from genesis with one binary since its v0.0.9 upgrade, so
+this is the only way back after a wipe. Once the chain is past its
 `snapshot-interval` (`Instructions/app.toml.example` ships
 `snapshot-interval = 1000`, and live peers need to actually be running with
-that set to have snapshots to serve), you can state-sync instead: fetch a
+that set to have snapshots to serve), you can state-sync: fetch a
 recent trusted height/hash from a live peer and the node bootstraps from a
 snapshot instead of replaying every block. `new-validator.sh` already does
 this automatically for a brand-new validator (`fetch_statesync_trust` /
@@ -1205,7 +1206,8 @@ node after a manual wipe.
    be left `true` or set back to `false`; it only affects the initial
    bootstrap of an empty node home.
 
-If the chain is younger than one `snapshot-interval`, or no reachable peer has
-snapshots yet, state-sync's "discovering snapshots" phase hangs with nothing
-to discover — fall back to a plain replay from genesis instead (cheap at that
-age anyway).
+If no reachable peer has a snapshot, state-sync's "discovering snapshots" phase
+hangs with nothing to discover. Right after a chain upgrade, wait for the first
+snapshot taken after the upgrade height (one every 1,000 blocks): the new binary
+refuses to run from an older one. Only a chain younger than one
+`snapshot-interval`, such as a new testnet, can be replayed from genesis instead.

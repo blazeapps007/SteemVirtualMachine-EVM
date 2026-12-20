@@ -173,7 +173,7 @@ fi
 
 # ── 3. pull the fixed image and recreate only the oracle ────────────────────
 IMAGE="$($COMPOSE --profile "$CLIENT" config 2>/dev/null | awk -v s="  $SERVICE:" '$0==s{f=1;next} f&&/^  [^ ]/{f=0} f&&$1=="image:"{print $2; exit}')"
-IMAGE="${IMAGE:-steemblazer/steemvm-oracle-$CLIENT:v0.0.8}"
+IMAGE="${IMAGE:-steemblazer/steemvm-oracle-$CLIENT:v0.0.9}"
 before="$(docker image inspect -f '{{.Id}}' "$IMAGE" 2>/dev/null || true)"
 if [ "$PULL" = 1 ]; then
   log "Pulling $IMAGE…"

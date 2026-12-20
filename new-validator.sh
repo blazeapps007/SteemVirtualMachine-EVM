@@ -124,12 +124,13 @@ fix_mempool_type() {
 # to hand back a trust anchor below this height and the caller falls back to
 # a normal replay from genesis instead (cheap anyway at this height).
 MIN_STATESYNC_HEIGHT=1500
+SNAPSHOT_INTERVAL=1000   # Instructions/app.toml.example
 
 # fetch_statesync_trust queries $SEED_RPC for a recent, verifiable block
 # height+hash to use as state-sync's light-client trust anchor. Sets
 # TRUST_HEIGHT/TRUST_HASH; returns 1 (leaving both unset) on any failure —
 # including "chain too young for a snapshot to exist yet" — so the caller
-# can fall back to a normal full replay from genesis instead.
+# can decide whether a replay from genesis is possible instead.
 fetch_statesync_trust() {
   TRUST_HEIGHT="" TRUST_HASH=""
   command -v curl >/dev/null 2>&1 && command -v jq >/dev/null 2>&1 || return 1
@@ -146,6 +147,47 @@ fetch_statesync_trust() {
   [ -n "$hash" ] || return 1
   TRUST_HEIGHT="$h" TRUST_HASH="$hash"
   return 0
+}
+
+seed_height() {
+  curl -fsS -m 15 "${SEED_RPC%/}/status" 2>/dev/null | jq -r '.result.sync_info.latest_block_height // empty' 2>/dev/null || true
+}
+
+# check_chain_version: a new node state-syncs on the node image's binary, so
+# that must be the version the chain runs today, and a snapshot taken after that
+# version's upgrade height must exist (an older one makes x/upgrade halt the node
+# with "BINARY UPDATED BEFORE TRIGGER"). Stops before the node home is touched.
+# Sets UPGRADE_HEIGHT, empty if this version didn't start at an upgrade.
+check_chain_version() {
+  local chain_ver image_ver latest ready
+  UPGRADE_HEIGHT=""
+  command -v curl >/dev/null 2>&1 && command -v jq >/dev/null 2>&1 || die "curl and jq are required."
+  # ?t=: CometBFT marks abci_info cacheable for a day, so a proxy can keep
+  # answering with the version from before an upgrade.
+  chain_ver="$(curl -fsS -m 15 "${SEED_RPC%/}/abci_info?t=$(date +%s)" 2>/dev/null | jq -r '.result.response.version // empty' 2>/dev/null || true)"
+  [ -n "$chain_ver" ] || die "could not read the chain's software version from $SEED_RPC. Re-run with SEED_RPC=<a synced node's RPC>."
+
+  log "Pulling $STEEMVM_IMAGE…"
+  docker pull -q "$STEEMVM_IMAGE" >/dev/null 2>&1 || warn "could not pull $STEEMVM_IMAGE — using the local image, or building it."
+  if docker image inspect "$STEEMVM_IMAGE" >/dev/null 2>&1; then
+    image_ver="$(docker run --rm --entrypoint "$BIN" "$STEEMVM_IMAGE" version 2>/dev/null | tr -d '[:space:]' || true)"
+  else   # compose will build it from this checkout
+    image_ver="$(sed -n 's/^[[:space:]]*VERSION[[:space:]]*:=[[:space:]]*\([0-9][^[:space:]]*\).*/\1/p' Makefile | head -1)"
+  fi
+  [ "$image_ver" = "$chain_ver" ] || die "the chain runs steemvmd $chain_ver, but $STEEMVM_IMAGE is ${image_ver:-unknown}. Run: git fetch origin && git checkout release/v$chain_ver && git pull — then re-run. Nothing was started."
+  ok "The chain runs steemvmd $chain_ver, the same as $STEEMVM_IMAGE."
+
+  docker image inspect "$STEEMVM_IMAGE" >/dev/null 2>&1 || return 0
+  UPGRADE_HEIGHT="$(docker run --rm --entrypoint "$BIN" "$STEEMVM_IMAGE" query upgrade applied "v$chain_ver" \
+      --node "$(rpc_with_port "$SEED_RPC")" --output json 2>/dev/null | jq -r '.height // empty' 2>/dev/null || true)"
+  [[ "$UPGRADE_HEIGHT" =~ ^[0-9]+$ ]] || { UPGRADE_HEIGHT=""; return 0; }
+  [ -d "$STEEMVM_HOME/data/application.db" ] && return 0   # has its state already
+  latest="$(seed_height)"
+  # First snapshot height at or after the upgrade, plus a little time to write it.
+  ready=$(( (UPGRADE_HEIGHT + SNAPSHOT_INTERVAL - 1) / SNAPSHOT_INTERVAL * SNAPSHOT_INTERVAL + 20 ))
+  if [[ "$latest" =~ ^[0-9]+$ ]] && [ "$latest" -lt "$ready" ]; then
+    die "the chain upgraded to v$chain_ver at block $UPGRADE_HEIGHT and has no snapshot from after it yet. Re-run once it passes block $ready (it is at $latest, about $(( (ready - latest) * 6 / 60 + 1 )) minutes away). Nothing was started."
+  fi
 }
 
 # Standing extra peers (blaze.apps, the SteemVM-Manaslu-81630 genesis node — only nodes
@@ -492,6 +534,7 @@ if [ -z "${SEED_RPC:-}" ]; then
   read -rp "Existing node's RPC to fetch genesis + sync from [https://rpc.steemvmscan.com]: " SEED_RPC < /dev/tty
 fi
 SEED_RPC="${SEED_RPC:-https://rpc.steemvmscan.com}"
+check_chain_version
 mkdir -p "$STEEMVM_HOME/config"
 
 if command -v curl >/dev/null 2>&1 && command -v jq >/dev/null 2>&1 \
@@ -511,8 +554,13 @@ if fetch_statesync_trust; then
 else
   # A young chain has no snapshot yet: replay it from genesis instead. That
   # only works while the chain has had no coordinated upgrade (one binary
-  # can't replay both sides of one).
-  warn "state-sync unavailable (chain below height $MIN_STATESYNC_HEIGHT, or $SEED_RPC unreachable) — replaying from genesis instead."
+  # can't replay both sides of one), so an older chain stops here.
+  SEED_HEIGHT="$(seed_height)"
+  if [[ "$SEED_HEIGHT" =~ ^[0-9]+$ ]] && [ "$SEED_HEIGHT" -lt "$MIN_STATESYNC_HEIGHT" ] && [ -z "$UPGRADE_HEIGHT" ]; then
+    warn "the chain is at height $SEED_HEIGHT, younger than one snapshot interval — replaying it from genesis instead of state-sync."
+  else
+    die "state-sync unavailable from $SEED_RPC (no recent block to trust), and this chain can't be replayed from genesis with one binary. Re-run with SEED_RPC=<a synced node's RPC>."
+  fi
 fi
 
 if fetch_seed_peer; then

@@ -10,8 +10,9 @@ gateway account on Steem is attested by SteemVM's validators and minted 1:1 as
 as `asbd`). From there it behaves like any EVM-native asset: send it from
 MetaMask, use it in Solidity contracts, stake it, or bridge it back out to Steem.
 
-Mainnet runs release **v0.0.8**, launched from genesis (no earlier upgrades to
-replay).
+Mainnet runs release **v0.0.9**. It launched from genesis on v0.0.8 and upgraded
+in place at block 595,320, so a new node state-syncs instead of replaying from
+genesis.
 
 Two things make SteemVM more than a generic bridge:
 
@@ -180,7 +181,7 @@ the canonical node configuration (`app.toml.example`, `config.toml.example`,
 home on its first start.
 
 The fastest way to get a node running is from the repository root. Compose
-pulls the published `steemblazer/steemvmd:v0.0.8` image (and builds it from
+pulls the published `steemblazer/steemvmd:v0.0.9` image (and builds it from
 the `Dockerfile` only if it can't be pulled):
 
 ```sh

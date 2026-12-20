@@ -702,7 +702,9 @@ for rpc in $STATESYNC_RPCS $(for ip in $NODE_IPS; do printf 'http://%s:%s ' "$ip
   [ -n "$latest" ] && [ "$latest" -ge "$MIN_STATESYNC_HEIGHT" ] || continue
   h=$((latest - 1000)); [ "$h" -lt 1 ] && h=1
   hash="$(curl -fsS --max-time 10 "${rpc%/}/commit?height=$h" 2>/dev/null | jq -r '.result.signed_header.commit.block_id.hash // empty' 2>/dev/null)"
-  ver="$(curl -fsS --max-time 10 "${rpc%/}/abci_info" 2>/dev/null | jq -r '.result.response.version // empty' 2>/dev/null)"
+  # ?t=: CometBFT marks abci_info cacheable for a day, so a proxy can keep
+  # answering with the version from before an upgrade.
+  ver="$(curl -fsS --max-time 10 "${rpc%/}/abci_info?t=$(date +%s)" 2>/dev/null | jq -r '.result.response.version // empty' 2>/dev/null)"
   [ -n "$hash" ] && [ -n "$ver" ] || continue
   TRUST_HEIGHT="$h" TRUST_HASH="$hash" TRUST_SEED="${rpc%/}" CHAIN_VER="$ver"
   break

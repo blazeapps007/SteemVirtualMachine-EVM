@@ -418,7 +418,9 @@ ROOT_PINS="$(./unpin_images.sh --check)"
 if [ "$NEW_CHAIN" = "0" ] && [ "$REJOIN_ONLY" = "0" ]; then
   CHAIN_VER=""
   for rpc in "$SEED_RPC" https://rpc.steemvmscan.com; do
-    CHAIN_VER="$(curl -fsS -m 15 "${rpc%/}/abci_info" 2>/dev/null | jq -r '.result.response.version // empty' 2>/dev/null || true)"
+    # ?t=: CometBFT marks abci_info cacheable for a day, so a proxy can keep
+    # answering with the version from before an upgrade.
+    CHAIN_VER="$(curl -fsS -m 15 "${rpc%/}/abci_info?t=$(date +%s)" 2>/dev/null | jq -r '.result.response.version // empty' 2>/dev/null || true)"
     [ -n "$CHAIN_VER" ] && break
   done
   IMAGE_TAG="${STEEMVM_IMAGE##*:}"; IMAGE_TAG="${IMAGE_TAG#v}"

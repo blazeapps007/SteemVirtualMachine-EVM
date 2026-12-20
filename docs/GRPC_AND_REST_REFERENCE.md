@@ -412,8 +412,8 @@ Wired but inert on this chain — CLAUDE.md notes "no inflation (mint params are
 
 ### upgrade — `cosmos.upgrade.v1beta1`
 
-`app/upgrades.go` registers handlers `v0.0.3` through `v0.0.8`, all dormant on mainnet (launched
-from genesis on v0.0.8). The node runs under cosmovisor so a gov software-upgrade auto-swaps the
+`app/upgrades.go` registers handlers `v0.0.3` through `v0.0.9`. Mainnet launched from genesis on
+v0.0.8, so only `v0.0.9` has run there, at block 595,320. The node runs under cosmovisor so a gov software-upgrade auto-swaps the
 staged binary at the target height. **Query** (5 methods, all REST GET)
 
 | RPC | REST path | Description |

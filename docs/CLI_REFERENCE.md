@@ -311,9 +311,9 @@ directly-signed tx messages at all — only the gov-gated `update-params-proposa
 
 ### 2.9 `upgrade`
 
-`app/upgrades.go` registers handlers `v0.0.3` through `v0.0.8`. They carried an earlier chain
-through its upgrades and are dormant on mainnet, which launched from genesis on v0.0.8; the next
-release adds its own. The node runs under cosmovisor so a gov software-upgrade auto-swaps the
+`app/upgrades.go` registers handlers `v0.0.3` through `v0.0.9`. Those up to `v0.0.8` carried an
+earlier chain through its upgrades and are dormant on mainnet, which launched from genesis on
+v0.0.8. `v0.0.9` ran at block 595,320, mainnet's first upgrade; the next release adds its own. The node runs under cosmovisor so a gov software-upgrade auto-swaps the
 staged binary at the plan height.
 
 | Kind | Command | Args |

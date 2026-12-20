@@ -1,8 +1,8 @@
 services:
   steemvm:
     # Pre-built image (see Dockerfile) — no more `make install` inside the
-    # container on every start. Defaults to this release's published
-    # image, which a new chain runs from its genesis block.
+    # container on every start. Defaults to the version the chain runs now
+    # (mainnet switched to v0.0.9 at block 595320). A new node state-syncs on it.
     # To run a different image once, set it on the command line
     # (STEEMVM_IMAGE=you/steemvmd:tag docker compose up -d steemvm). Don't pin it
     # in the repo-root .env: that overrides this default on every later release;
@@ -21,7 +21,7 @@ services:
     # named below isn't already pulled, compose falls back to building it
     # locally from ./Dockerfile (same as always, just now cached properly
     # instead of rebuilding from scratch every start).
-    image: ${STEEMVM_IMAGE:-steemblazer/steemvmd:v0.0.8}
+    image: ${STEEMVM_IMAGE:-steemblazer/steemvmd:v0.0.9}
     build:
       context: .
       dockerfile: Dockerfile

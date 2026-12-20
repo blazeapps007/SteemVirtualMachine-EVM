@@ -7,10 +7,12 @@
 #   docker logs -f steemvm-rpc
 #
 # At a chain upgrade height the node stops; bump the image tag and "up -d".
+# The default is the version the chain runs now (v0.0.9, since block 595320).
+# One binary can't replay the chain from genesis any more, so keep the volume.
 name: steemvm-rpc
 services:
   node:
-    image: ${RPC_IMAGE:-steemblazer/steemvmd:v0.0.8}
+    image: ${RPC_IMAGE:-steemblazer/steemvmd:v0.0.9}
     container_name: steemvm-rpc
     restart: unless-stopped
     stop_grace_period: 60s
