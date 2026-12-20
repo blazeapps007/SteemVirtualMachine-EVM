@@ -20,7 +20,8 @@
 # private addresses, EXCLUDE_IPS, and duplicates (by node ID and by IP).
 #
 # Patches $STEEMVM_HOME/config/config.toml (and the Instructions/config.toml
-# cache). Called from update.sh as one step of a full update; standalone, add
+# cache). Run by docker-entrypoint.sh on every start of the node container
+# (UPDATE_PEERS=0 turns that off) and by update.sh --resync; standalone, add
 # --restart to restart the node so the new list takes effect.
 #
 # Usage: ./update_peers.sh [--restart | --no-restart-hint]
@@ -39,6 +40,9 @@
 #   STEEMVM_HOME  node home to patch (default: the running node's mount,
 #                 else $HOME/.steemvm)
 #   CONTAINER   the node container (default: steemvm-node)
+#   CHAIN_ID    the network PEERS_RPC and the standing list belong to (default:
+#               SteemVM-Manaslu-81630); a node on another chain is left alone
+#   P2P_TRIES, P2P_TIMEOUT  tries per p2p port (3) and seconds per try (5)
 
 if [ -z "${BASH_VERSION:-}" ]; then
   if command -v bash >/dev/null 2>&1; then
@@ -59,6 +63,9 @@ P2P_PORT="${P2P_PORT:-26656}"
 RPC_PORT="${RPC_PORT:-26657}"
 LOCAL_RPC="${LOCAL_RPC:-http://127.0.0.1:${RPC_PORT}}"
 CONTAINER="${CONTAINER:-steemvm-node}"
+CHAIN_ID="${CHAIN_ID:-SteemVM-Manaslu-81630}"
+P2P_TRIES="${P2P_TRIES:-3}"
+P2P_TIMEOUT="${P2P_TIMEOUT:-5}"
 
 log()  { printf '\033[1;36m==>\033[0m %s\n' "$*"; }
 ok()   { printf '\033[1;32m✔\033[0m %s\n' "$*"; }
@@ -80,6 +87,13 @@ esac
 if [ -z "${STEEMVM_HOME:-}" ]; then
   STEEMVM_HOME="$(docker inspect -f '{{range .Mounts}}{{if eq .Destination "/root/.steemvm"}}{{.Source}}{{end}}{{end}}' "$CONTAINER" 2>/dev/null || true)"
   STEEMVM_HOME="${STEEMVM_HOME:-$HOME/.steemvm}"
+fi
+
+# A testnet or local chain must not get this network's peers.
+NODE_CHAIN="$(jq -r '.chain_id // empty' "$STEEMVM_HOME/config/genesis.json" 2>/dev/null || true)"
+if [ -n "$NODE_CHAIN" ] && [ "$NODE_CHAIN" != "$CHAIN_ID" ]; then
+  warn "this node runs $NODE_CHAIN, the peer list is for $CHAIN_ID — nothing changed (set CHAIN_ID, PEERS_RPC, NODE_IPS and KNOWN_PEERS for that network)."
+  exit 0
 fi
 
 # detect_self_ip: prefer matching a known IP against this host's own network
@@ -146,16 +160,16 @@ private_ip() {
   return 1
 }
 
-# p2p_open <ip> <port>: the p2p port accepts a TCP connection from here. Three
+# p2p_open <ip> <port>: the p2p port accepts a TCP connection from here. Several
 # tries, so one lost connection doesn't drop a good peer.
 # (A subshell, so a timed-out attempt doesn't print "Terminated".)
 p2p_open() {
-  local try
-  for try in 1 2 3; do
-    ( timeout 5 bash -c "exec 3<>/dev/tcp/$1/$2" ) 2>/dev/null && return 0
-    [ "$try" = 3 ] || sleep 1
+  local try=1
+  while :; do
+    ( timeout "$P2P_TIMEOUT" bash -c "exec 3<>/dev/tcp/$1/$2" ) 2>/dev/null && return 0
+    [ "$try" -ge "$P2P_TRIES" ] && return 1
+    try=$((try + 1)); sleep 1
   done
-  return 1
 }
 
 # self_id_from_key: this node's ID from its node_key.json (the first 20 bytes
@@ -220,6 +234,7 @@ if [ -n "$PEERS_RPC" ]; then
 fi
 
 for ip in $NODE_IPS; do
+  case "$CANDIDATES" in *" $ip:$P2P_PORT "*) continue ;; esac   # listed by a live node above
   if id="$(fetch_node_id "$ip")"; then src="its RPC"
   elif id="$(id_from_net_info "$ip")"; then src="connected to this node now"
   elif id="$(id_from_config "$ip")"; then src="kept from config.toml"
@@ -238,11 +253,21 @@ if [ -n "$PEERS_RPC" ] && [ "$PEERS_RPC_OK" = "0" ]; then
   done <<< "$EXISTING_PEERS"
 fi
 
+# ── probe every address at once (a dead one costs the full timeout) ──────────
+PROBE_DIR="$(mktemp -d)"
+trap 'rm -rf "$PROBE_DIR"' EXIT
+while read -r addr; do
+  ip="${addr%:*}"
+  [ -n "$ip" ] && [ "$ip" != "$SELF_IP" ] && ! private_ip "$ip" || continue
+  ( p2p_open "$ip" "${addr##*:}" && : > "$PROBE_DIR/$addr" ) < /dev/null &
+done < <(printf '%s' "$CANDIDATES" | awk 'NF { print $2 }' | sort -u)
+wait
+
 # ── filter ───────────────────────────────────────────────────────────────────
 PEER_LIST="" SEEN_IDS=" " SEEN_IPS=" " SEEN_ADDRS=" "
 while read -r id addr src; do
   [ -n "$id" ] || continue
-  ip="${addr%:*}" port="${addr##*:}"
+  ip="${addr%:*}"
   # Listed already, or this exact address was tried. Another address of a node
   # that didn't answer is still tried.
   case "$SEEN_IDS" in *" $id "*) continue ;; esac
@@ -254,7 +279,7 @@ while read -r id addr src; do
   case " $EXCLUDE_IPS " in *" $ip "*) log "skipping $id@$addr (EXCLUDE_IPS)"; continue ;; esac
   private_ip "$ip" && { log "skipping $id@$addr (private address)"; continue; }
   case "$SEEN_IPS" in *" $ip "*) log "skipping $id@$addr (another node ID already listed for $ip)"; continue ;; esac
-  if ! p2p_open "$ip" "$port"; then
+  if [ ! -e "$PROBE_DIR/$addr" ]; then
     warn "skipping $id@$addr ($src): its p2p port doesn't answer from here (behind NAT, or down)"
     continue
   fi

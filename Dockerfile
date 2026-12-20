@@ -57,8 +57,9 @@ RUN --mount=type=cache,target=/root/go/pkg/mod \
  && /root/go/bin/cosmovisor version 2>&1 | grep -q "v1.7.3"
 
 FROM debian:trixie-slim
+# curl and jq: docker-entrypoint.sh runs update_peers.sh on every start.
 RUN apt-get update \
- && apt-get install -y --no-install-recommends ca-certificates \
+ && apt-get install -y --no-install-recommends ca-certificates curl jq \
  && rm -rf /var/lib/apt/lists/*
 RUN mkdir -p /root/go/bin
 COPY --from=builder /root/go/bin/steemvmd   /root/go/bin/steemvmd

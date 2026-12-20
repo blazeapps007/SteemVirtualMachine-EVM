@@ -200,6 +200,11 @@ Wait until it reports `"catching_up": false`. You can also watch the block
 height climb in the logs (`docker compose logs -f`). Docker keeps at most 20 MB of
 logs per container (`x-logging` in `docker-compose.yml`).
 
+Every start of the node container first refreshes `persistent_peers` from the
+live network (`update_peers.sh`, about 10 seconds). To keep your own peer list,
+set `UPDATE_PEERS=0` in the repo-root `.env`; a node with `pex = false` (behind
+sentries) is skipped by itself.
+
 > **Serving snapshots (for state-sync).** So that *future* validators can
 > state-sync, nodes need to produce snapshots. `Instructions/app.toml` ships with
 > `[state-sync] snapshot-interval = 1000`, so a fresh node serves them

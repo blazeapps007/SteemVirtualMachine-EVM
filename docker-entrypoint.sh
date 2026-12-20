@@ -85,6 +85,23 @@ if [ -n "$VER" ]; then
   cp /root/go/bin/steemvmd "/root/.steemvm/cosmovisor/upgrades/v$VER/bin/steemvmd"
 fi
 
+# Refresh persistent_peers from the live network (update_peers.sh leaves out this
+# node and nodes behind NAT). Best effort: a failure or timeout keeps the current
+# list and never keeps the node from starting. Skipped with UPDATE_PEERS=0, and
+# with pex = false: such a node (a validator behind sentries) has a peer list its
+# operator chose.
+NODE_CONFIG=/root/.steemvm/config/config.toml
+if [ "${UPDATE_PEERS:-1}" = 0 ]; then
+  echo "entrypoint: UPDATE_PEERS=0 — keeping persistent_peers as it is." >&2
+elif grep -q '^pex = false' "$NODE_CONFIG" 2>/dev/null; then
+  echo "entrypoint: pex = false — keeping persistent_peers as it is." >&2
+elif [ -f /workspace/update_peers.sh ] && command -v curl >/dev/null 2>&1 && command -v jq >/dev/null 2>&1; then
+  echo "entrypoint: refreshing persistent_peers (update_peers.sh)…" >&2
+  ( cd /workspace && STEEMVM_HOME=/root/.steemvm P2P_TRIES=2 P2P_TIMEOUT=3 \
+      timeout 40 bash ./update_peers.sh --no-restart-hint ) >&2 \
+    || echo "entrypoint: could not refresh persistent_peers — starting with the current list." >&2
+fi
+
 # Explicit 0.0.0.0 bindings on every server regardless of what's baked into
 # app.toml/config.toml (CLI flags always win) — this is what makes the ports
 # published by docker-compose.yml actually reachable from outside the

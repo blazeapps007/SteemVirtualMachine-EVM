@@ -399,7 +399,8 @@ fi
 # ── 8. start the node ────────────────────────────────────────────────────────
 log "Starting the node…"
 NODE_STARTED=1   # from here on the home is a live chain: never remove it
-$COMPOSE up -d steemvm
+# A new chain starts with no peers: the live network's would be another chain's.
+UPDATE_PEERS=0 $COMPOSE up -d steemvm
 node() { $DOCKER exec "$CONTAINER" "$BIN" "$@" --home /root/.steemvm; }
 deadline=$(( $(date +%s) + START_TIMEOUT ))
 height=0
