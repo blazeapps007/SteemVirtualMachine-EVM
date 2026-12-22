@@ -3,9 +3,11 @@
   "remote_rpc": "https://ethereum-sepolia-rpc.publicnode.com",
   "remote_chain_id": 11155111,
   "contracts": "/out",
-  "caps": ["25000", "100"],
-  "daily_limits": ["5000", "50"],
-  "min_amounts": ["1", "0.1"],
+  "tokens": [
+    {"token": "0x0000000000000000000000000000000000000000", "name": "STEEM", "symbol": "STEEM", "decimals": 18, "cap": "25000", "daily_limit": "5000", "min_amount": "1"},
+    {"token": "0x0000000000000000000000000000000000000901", "name": "SBD", "symbol": "SBD", "decimals": 18, "cap": "100", "daily_limit": "50", "min_amount": "0.1"},
+    {"token": "0x6103286f7e807a9E582EDB35c503D0ee7851DE58", "name": "Sherpa", "symbol": "SHERPA", "decimals": 18, "cap": "3000000", "daily_limit": "500000", "min_amount": "100"}
+  ],
   "raise_delay": 300,
   "unpause_delay": 300,
   "migrate_delay": 600,

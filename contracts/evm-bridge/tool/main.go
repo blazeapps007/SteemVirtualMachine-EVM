@@ -2,10 +2,12 @@
 // testnet, makes the keys and sends test transfers.
 //
 //	bridgetool keys   <dir>                      make testnet keys and the node plan
-//	bridgetool deploy <dir>                      custody and hub on SteemVM
+//	bridgetool deploy <dir>                      custody, token list and hub on SteemVM
 //	bridgetool minter <dir>                      start the hub, then the contract on the other chain
-//	bridgetool out    <dir> <steem|sbd> <amount> <fee>
-//	bridgetool back   <dir> <steem|sbd> <amount>
+//	bridgetool out    <dir> <symbol> <amount> <fee>  from SteemVM to the other chain
+//	bridgetool back   <dir> <symbol> <amount>        from the other chain to SteemVM
+//	bridgetool mock   <dir> <name> <symbol> <decimals> <amount>  a test token on the other chain, for the user
+//	bridgetool replace <dir>                     deploy a contract that can replace the one on the other chain
 //	bridgetool gas    <dir> <validator> <amount> [back]
 //	bridgetool stake  <dir> <validator> <amount> give a validator more stake
 //	bridgetool attack <dir>                      strangers call everything they shouldn't
@@ -46,22 +48,33 @@ import (
 
 // Config describes one deployment.
 type Config struct {
-	LocalRPC      string    `json:"local_rpc"`
-	RemoteRPC     string    `json:"remote_rpc"`
-	RemoteChainID uint64    `json:"remote_chain_id"`
-	Contracts     string    `json:"contracts"` // forge's out directory
-	Caps          [2]string `json:"caps"`
-	DailyLimits   [2]string `json:"daily_limits"`
-	MinAmounts    [2]string `json:"min_amounts"`
-	RaiseDelay    int64     `json:"raise_delay"` // seconds
-	UnpauseDelay  int64     `json:"unpause_delay"`
-	MigrateDelay  int64     `json:"migrate_delay"`
-	SetInterval   int64     `json:"set_interval"`
-	JailGrace     int64     `json:"jail_grace_blocks"`
-	RelayerMin    string    `json:"relayer_min_balance"`
-	RelayReward   string    `json:"relay_reward"`
-	Rewards       string    `json:"rewards"`
-	RPCs          []struct {
+	LocalRPC      string `json:"local_rpc"`
+	RemoteRPC     string `json:"remote_rpc"`
+	RemoteChainID uint64 `json:"remote_chain_id"`
+	Contracts     string `json:"contracts"` // forge's out directory
+	Tokens        []struct {
+		Token      common.Address `json:"token"` // on SteemVM; zero = STEEM
+		Name       string         `json:"name"`
+		Symbol     string         `json:"symbol"`
+		Decimals   uint8          `json:"decimals"`
+		Cap        string         `json:"cap"`
+		DailyLimit string         `json:"daily_limit"`
+		MinAmount  string         `json:"min_amount"`
+	} `json:"tokens"`
+	Gifts []struct { // testnet only: tokens the user gets from a holder on the copy
+		Token  common.Address `json:"token"`
+		From   common.Address `json:"from"`
+		Amount string         `json:"amount"`
+	} `json:"gifts"`
+	RaiseDelay   int64  `json:"raise_delay"` // seconds
+	UnpauseDelay int64  `json:"unpause_delay"`
+	MigrateDelay int64  `json:"migrate_delay"`
+	SetInterval  int64  `json:"set_interval"`
+	JailGrace    int64  `json:"jail_grace_blocks"`
+	RelayerMin   string `json:"relayer_min_balance"`
+	RelayReward  string `json:"relay_reward"`
+	Rewards      string `json:"rewards"`
+	RPCs         []struct {
 		Provider string `json:"provider"`
 		URL      string `json:"url"`
 	} `json:"rpcs"`
@@ -83,18 +96,19 @@ type validatorKeys struct {
 }
 
 type deployment struct {
-	Hub          common.Address    `json:"hub"`
-	Custody      common.Address    `json:"custody"`
-	Minter       common.Address    `json:"minter"`
-	Tokens       [2]common.Address `json:"tokens"`
-	RemoteNonce  uint64            `json:"remote_nonce"`
-	Transactions []string          `json:"transactions"`
+	Hub          common.Address   `json:"hub"`
+	Custody      common.Address   `json:"custody"`
+	TokenList    common.Address   `json:"token_list"`
+	Minter       common.Address   `json:"minter"`
+	Vault        common.Address   `json:"vault"`
+	Tokens       []common.Address `json:"tokens"`
+	RemoteNonce  uint64           `json:"remote_nonce"`
+	Transactions []string         `json:"transactions"`
 }
 
 var (
 	ctx     = context.Background()
 	staking = common.HexToAddress("0x0000000000000000000000000000000000000800")
-	sbd     = common.HexToAddress("0x0000000000000000000000000000000000000901")
 	gov     = common.HexToAddress("0x7b5Fe22B5446f7C62Ea27B8BD71CeF94e03f3dF2")
 )
 
@@ -107,7 +121,7 @@ func main() {
 
 func run(args []string) error {
 	if len(args) < 2 {
-		return errors.New("usage: bridgetool <keys|deploy|minter|out|back|gas|stake|again|attack|drill|show> <dir> …")
+		return errors.New("usage: bridgetool <keys|deploy|minter|out|back|mock|replace|gas|stake|again|attack|drill|show> <dir> …")
 	}
 	sdk.GetConfig().SetBech32PrefixForAccount("steem", "steempub")
 	cmd, dir, args := args[0], args[1], args[2:]
@@ -116,7 +130,7 @@ func run(args []string) error {
 		return err
 	}
 	t := &tool{dir: dir, cfg: c}
-	need := map[string]int{"out": 3, "back": 2, "gas": 2, "stake": 2, "again": 1}[cmd]
+	need := map[string]int{"out": 3, "back": 2, "mock": 4, "gas": 2, "stake": 2, "again": 1}[cmd]
 	if len(args) < need {
 		return fmt.Errorf("%s needs %d more argument(s)", cmd, need)
 	}
@@ -125,6 +139,11 @@ func run(args []string) error {
 	}
 	if err := t.open(); err != nil {
 		return err
+	}
+	if cmd != "deploy" && cmd != "minter" {
+		if err := t.useCurrentMinter(); err != nil {
+			return err
+		}
 	}
 	switch cmd {
 	case "deploy":
@@ -135,6 +154,10 @@ func run(args []string) error {
 		return t.out(args[0], args[1], args[2])
 	case "back":
 		return t.back(args[0], args[1])
+	case "mock":
+		return t.mock(args[0], args[1], args[2], args[3])
+	case "replace":
+		return t.replace()
 	case "gas":
 		return t.gas(args[0], args[1], len(args) > 2)
 	case "stake":
@@ -207,9 +230,16 @@ func (t *tool) makeKeys() error {
 		Address string `json:"address"`
 		Coins   string `json:"coins"`
 	}
+	type gift struct {
+		Token  common.Address `json:"token"`
+		From   common.Address `json:"from"`
+		To     common.Address `json:"to"`
+		Amount string         `json:"amount"`
+	}
 	plan := struct {
-		Validators []val `json:"validators"`
-		Accounts   []acc `json:"accounts"`
+		Validators []val  `json:"validators"`
+		Accounts   []acc  `json:"accounts"`
+		Tokens     []gift `json:"tokens"`
 	}{}
 	coins := func(steem, sbd string) string {
 		if sbd == "0" {
@@ -254,6 +284,9 @@ func (t *tool) makeKeys() error {
 	k.Stranger, stranger = newKey()
 	plan.Accounts = append(plan.Accounts, acc{bech(user), coins("100000", "1000")}, acc{bech(stranger), coins("1000", "10")},
 		acc{bech(crypto.PubkeyToAddress(deployer.PublicKey)), coins("100000", "0")})
+	for _, g := range t.cfg.Gifts {
+		plan.Tokens = append(plan.Tokens, gift{g.Token, g.From, user, units(g.Amount).String()})
+	}
 	if err := save(t.dir, "plan.json", plan); err != nil {
 		return err
 	}
@@ -407,8 +440,27 @@ func (t *tool) create(c chain, key *ecdsa.PrivateKey, name string, want common.A
 	return nil
 }
 
-// deploy puts custody and the hub on SteemVM. Each needs the other's address, and
-// the hub needs the other chain's, so all are worked out first.
+// firstTokens is the list both chains start with.
+func (t *tool) firstTokens() []evmbridge.Token {
+	var out []evmbridge.Token
+	for _, x := range t.cfg.Tokens {
+		amount := func(s string) *big.Int {
+			v, err := evmbridge.ParseUnitsOf(s, x.Decimals)
+			if err != nil {
+				panic(err)
+			}
+			return v
+		}
+		out = append(out, evmbridge.Token{
+			ChainId: t.local.id.Uint64(), Token: x.Token, Decimals: x.Decimals, Name: x.Name, Symbol: x.Symbol,
+			Cap: amount(x.Cap), DailyLimit: amount(x.DailyLimit), MinAmount: amount(x.MinAmount),
+		})
+	}
+	return out
+}
+
+// deploy puts custody, the token list and the hub on SteemVM. Each needs the
+// others' addresses, and the other chain's, so all are worked out first.
 func (t *tool) deploy() error {
 	if t.dep.Hub != (common.Address{}) {
 		return errors.New("deploy.json exists: already deployed")
@@ -425,20 +477,38 @@ func (t *tool) deploy() error {
 	if t.dep.RemoteNonce, err = t.remote.c.PendingNonceAt(ctx, me); err != nil {
 		return err
 	}
-	t.dep.Custody, t.dep.Hub = crypto.CreateAddress(me, n), crypto.CreateAddress(me, n+1)
+	t.dep.Custody, t.dep.TokenList, t.dep.Hub = crypto.CreateAddress(me, n), crypto.CreateAddress(me, n+1), crypto.CreateAddress(me, n+2)
 	t.dep.Minter = crypto.CreateAddress(me, t.dep.RemoteNonce)
-	t.dep.Tokens = [2]common.Address{crypto.CreateAddress(t.dep.Minter, 1), crypto.CreateAddress(t.dep.Minter, 2)}
-	pair := func(s [2]string) [2]*big.Int { return [2]*big.Int{units(s[0]), units(s[1])} }
-	if err := t.create(t.local, key, "SvmBridgeCustody", t.dep.Custody, t.dep.Hub, gov, sbd,
-		big.NewInt(t.cfg.RaiseDelay), pair(t.cfg.Caps), pair(t.cfg.DailyLimits)); err != nil {
+	t.dep.Vault = crypto.CreateAddress(t.dep.Minter, 1)
+	first := t.firstTokens()
+	var addrs []common.Address
+	var caps, limits []*big.Int
+	for _, x := range first {
+		addrs, caps, limits = append(addrs, x.Token), append(caps, x.Cap), append(limits, x.DailyLimit)
+	}
+	if err := t.create(t.local, key, "SvmBridgeCustody", t.dep.Custody, t.dep.Hub, gov,
+		big.NewInt(t.cfg.RaiseDelay), addrs, caps, limits); err != nil {
 		return err
+	}
+	if err := t.create(t.local, key, "SvmBridgeTokens", t.dep.TokenList, t.dep.Hub, t.dep.Custody,
+		t.cfg.RemoteChainID, t.dep.Minter, first); err != nil {
+		return err
+	}
+	tokens := evmbridge.TokensABI()
+	for i, x := range first {
+		in, _ := tokens.Pack("wrappedAt", uint32(i)) //nolint:gosec // small
+		out, err := t.local.c.CallContract(ctx, ethereum.CallMsg{To: &t.dep.TokenList, Data: in}, nil)
+		if err != nil {
+			return err
+		}
+		t.dep.Tokens = append(t.dep.Tokens, common.BytesToAddress(out))
+		fmt.Printf("w%s will be %s\n", x.Symbol, t.dep.Tokens[i])
 	}
 	type hubConfig struct {
 		Custody, Gov    common.Address
 		RemoteChainId   uint64 //nolint:revive,staticcheck // ABI name
 		Minter          common.Address
-		RemoteTokens    [2]common.Address
-		MinAmounts      [2]*big.Int
+		Tokens          common.Address
 		RaiseDelay      *big.Int
 		UnpauseDelay    *big.Int
 		SetInterval     *big.Int
@@ -453,7 +523,7 @@ func (t *tool) deploy() error {
 	}
 	if err := t.create(t.local, key, "SvmBridgeHub", t.dep.Hub, hubConfig{
 		Custody: t.dep.Custody, Gov: gov, RemoteChainId: t.cfg.RemoteChainID, Minter: t.dep.Minter,
-		RemoteTokens: t.dep.Tokens, MinAmounts: pair(t.cfg.MinAmounts), RaiseDelay: big.NewInt(t.cfg.RaiseDelay),
+		Tokens: t.dep.TokenList, RaiseDelay: big.NewInt(t.cfg.RaiseDelay),
 		UnpauseDelay: big.NewInt(t.cfg.UnpauseDelay), SetInterval: big.NewInt(t.cfg.SetInterval),
 		JailGraceBlocks: big.NewInt(t.cfg.JailGrace), RelayerMinBalance: units(t.cfg.RelayerMin), RelayReward: units(t.cfg.RelayReward),
 	}, rpcs); err != nil {
@@ -503,16 +573,16 @@ func (t *tool) minter() error {
 			return err
 		}
 	}
-	type info struct{ Cap, DailyLimit, MinAmount *big.Int }
-	var assets [2]info
-	for i := range assets {
-		assets[i] = info{units(t.cfg.Caps[i]), units(t.cfg.DailyLimits[i]), units(t.cfg.MinAmounts[i])}
-	}
 	if err := t.create(t.remote, dk, "BridgeMinter", t.dep.Minter,
 		evmbridge.ValidatorSet{Nonce: v.Active.Nonce, Signers: v.Active.Signers, Weights: v.Active.Weights},
-		t.dep.Hub, t.dep.Custody, common.Address{}, [2]common.Address{}, assets,
-		[3]*big.Int{big.NewInt(t.cfg.RaiseDelay), big.NewInt(t.cfg.UnpauseDelay), big.NewInt(t.cfg.MigrateDelay)}, []common.Address{}); err != nil {
+		t.dep.Hub, t.dep.Custody, t.local.id.Uint64(), common.Address{}, t.firstTokens(),
+		[3]*big.Int{big.NewInt(t.cfg.RaiseDelay), big.NewInt(t.cfg.UnpauseDelay), big.NewInt(t.cfg.MigrateDelay)}); err != nil {
 		return err
+	}
+	for _, a := range append([]common.Address{t.dep.Vault}, t.dep.Tokens...) {
+		if code, err := t.remote.c.CodeAt(ctx, a, nil); err != nil || len(code) == 0 {
+			return fmt.Errorf("nothing at %s, where SteemVM expects a contract (%v)", a, err)
+		}
 	}
 	data, _ := hubABI.Pack("fundRewards")
 	if _, err := t.local.send(dk, &t.dep.Hub, units(t.cfg.Rewards), data); err != nil {
@@ -523,46 +593,146 @@ func (t *tool) minter() error {
 
 // ------------------------------------------------------------------ transfers
 
-func assetOf(s string) (uint8, error) {
-	switch strings.ToLower(s) {
-	case "steem":
-		return 0, nil
-	case "sbd":
-		return 1, nil
+// replace deploys a successor for the current contract on the other chain. It does
+// nothing until validators vote `bridge migrate <address>` and the wait is over.
+func (t *tool) replace() error {
+	dk, err := deployerKey()
+	if err != nil {
+		return err
 	}
-	return 0, fmt.Errorf("%q must be steem or sbd", s)
+	h, err := t.hub(key(t.keys.Validators[0].Bridge))
+	if err != nil {
+		return err
+	}
+	v, err := h.View(ctx)
+	if err != nil {
+		return err
+	}
+	me := crypto.PubkeyToAddress(dk.PublicKey)
+	n, err := t.remote.c.PendingNonceAt(ctx, me)
+	if err != nil {
+		return err
+	}
+	return t.create(t.remote, dk, "BridgeMinter", crypto.CreateAddress(me, n),
+		evmbridge.ValidatorSet{Signers: []common.Address{}, Weights: []uint16{}},
+		t.dep.Hub, t.dep.Custody, t.local.id.Uint64(), v.Minter, []evmbridge.Token{},
+		[3]*big.Int{big.NewInt(t.cfg.RaiseDelay), big.NewInt(t.cfg.UnpauseDelay), big.NewInt(t.cfg.MigrateDelay)})
 }
 
-func (t *tool) out(asset, amount, fee string) error {
-	a, err := assetOf(asset)
+// useCurrentMinter follows a migration: deploy.json keeps the first contract, the
+// hub knows the one in use.
+func (t *tool) useCurrentMinter() error {
+	h, err := t.hub(key(t.keys.Validators[0].Bridge))
+	if err != nil {
+		return err
+	}
+	v, err := h.View(ctx)
+	if err != nil {
+		return err
+	}
+	t.dep.Minter = v.Minter
+	return nil
+}
+
+// token finds a listed token by its symbol.
+func (t *tool) token(symbol string) (uint32, evmbridge.TokenRow, error) {
+	h, err := t.hub(key(t.keys.Validators[0].Bridge))
+	if err != nil {
+		return 0, evmbridge.TokenRow{}, err
+	}
+	list, err := h.Listed(ctx)
+	if err != nil {
+		return 0, evmbridge.TokenRow{}, err
+	}
+	for id, x := range list {
+		if strings.EqualFold(x.Info.Symbol, symbol) {
+			return id, x, nil
+		}
+	}
+	return 0, evmbridge.TokenRow{}, fmt.Errorf("%q isn't listed", symbol)
+}
+
+func (t *tool) out(symbol, amount, fee string) error {
+	id, x, err := t.token(symbol)
+	if err != nil {
+		return err
+	}
+	v, err := evmbridge.ParseUnitsOf(amount, x.Info.Decimals)
 	if err != nil {
 		return err
 	}
 	k := key(t.keys.User)
 	me := crypto.PubkeyToAddress(k.PublicKey)
 	value := units(fee)
-	if a == 0 {
-		value.Add(value, units(amount))
-	} else {
-		data, _ := evmbridge.TokenABI().Pack("approve", t.dep.Custody, units(amount))
-		if _, err := t.local.send(k, &[]common.Address{sbd}[0], nil, data); err != nil {
+	if x.SvmToken == (common.Address{}) {
+		value.Add(value, v)
+	} else if x.Info.ChainId == t.local.id.Uint64() { // wrapped tokens need no approval
+		data, _ := evmbridge.TokenABI().Pack("approve", t.dep.Custody, v)
+		if _, err := t.local.send(k, &x.SvmToken, nil, data); err != nil {
 			return err
 		}
 	}
-	data, _ := evmbridge.HubABI().Pack("bridgeOut", a, me, units(amount), units(fee))
+	data, _ := evmbridge.HubABI().Pack("bridgeOut", id, me, v, units(fee))
 	_, err = t.local.send(k, &t.dep.Hub, value, data)
 	return err
 }
 
-func (t *tool) back(asset, amount string) error {
-	a, err := assetOf(asset)
+func (t *tool) back(symbol, amount string) error {
+	id, x, err := t.token(symbol)
+	if err != nil {
+		return err
+	}
+	v, err := evmbridge.ParseUnitsOf(amount, x.Info.Decimals)
 	if err != nil {
 		return err
 	}
 	k := key(t.keys.User)
-	data, _ := evmbridge.MinterABI().Pack("returnTokens", a, units(amount), crypto.PubkeyToAddress(k.PublicKey))
+	method := "returnTokens"
+	if x.Info.ChainId == t.cfg.RemoteChainID {
+		method = "depositTokens"
+		data, _ := evmbridge.TokenABI().Pack("approve", t.dep.Vault, v)
+		if _, err := t.remote.send(k, &x.RemoteToken, nil, data); err != nil {
+			return err
+		}
+	}
+	data, _ := evmbridge.MinterABI().Pack(method, id, v, crypto.PubkeyToAddress(k.PublicKey))
 	_, err = t.remote.send(k, &t.dep.Minter, nil, data)
 	return err
+}
+
+// mock deploys an ordinary token on the other chain, standing in for one like
+// USDT, and gives the user some.
+func (t *tool) mock(name, symbol, decimals, amount string) error {
+	dk, err := deployerKey()
+	if err != nil {
+		return err
+	}
+	d, err := strconv.ParseUint(decimals, 10, 8)
+	if err != nil {
+		return err
+	}
+	v, err := evmbridge.ParseUnitsOf(amount, uint8(d))
+	if err != nil {
+		return err
+	}
+	a, err := t.artifact("Base.t", "MockToken")
+	if err != nil {
+		return err
+	}
+	in, err := a.ABI.Pack("", name, symbol, uint8(d))
+	if err != nil {
+		return err
+	}
+	r, err := t.remote.send(dk, nil, nil, append(a.Bytecode, in...))
+	if err != nil {
+		return err
+	}
+	data, _ := a.ABI.Pack("mint", crypto.PubkeyToAddress(key(t.keys.User).PublicKey), v)
+	if _, err := t.remote.send(dk, &r.ContractAddress, nil, data); err != nil {
+		return err
+	}
+	fmt.Printf("%s %s\n", symbol, r.ContractAddress)
+	return nil
 }
 
 func (t *tool) account(name string) (*ecdsa.PrivateKey, error) {
@@ -645,8 +815,22 @@ func (t *tool) attack() error {
 	if err != nil {
 		return err
 	}
+	fake := evmbridge.Token{ChainId: t.remote.id.Uint64(), Token: from, Decimals: 18, Name: "Fake", Symbol: "FAKE", Cap: units("1"), DailyLimit: units("1"), MinAmount: new(big.Int)}
+	vault, tokens := evmbridge.VaultABI(), evmbridge.TokensABI()
 	calls := []call{
-		{t.remote, m, t.dep.Minter, "deliver", []any{big.NewInt(1 << 40), uint8(0), from, units("1"), set, sigs}},
+		{t.remote, m, t.dep.Minter, "addToken", []any{one, uint32(9), fake, set, sigs}},
+		{t.remote, m, t.dep.Minter, "adopt", nil},
+		{t.remote, m, t.dep.Minter, "depositTokens", []any{uint32(2), units("100"), from}},
+		{t.remote, vault, t.dep.Vault, "lock", []any{t.dep.Tokens[0], from, one}},
+		{t.remote, vault, t.dep.Vault, "release", []any{t.dep.Tokens[0], from, one}},
+		{t.remote, vault, t.dep.Vault, "createWrapped", []any{uint32(9), "x", "x", uint8(18)}},
+		{t.remote, vault, t.dep.Vault, "setController", []any{from}},
+		{t.local, tokens, t.dep.TokenList, "describe", []any{fake}},
+		{t.local, tokens, t.dep.TokenList, "list", []any{uint32(9)}},
+		{t.local, tokens, t.dep.TokenList, "setOpen", []any{uint32(2), false}},
+		{t.local, tokens, t.dep.TokenList, "setMinAmount", []any{uint32(2), one}},
+		{t.local, custody.ABI, t.dep.Custody, "addAsset", []any{uint32(9), from, true, one, one}},
+		{t.remote, m, t.dep.Minter, "deliver", []any{big.NewInt(1 << 40), uint32(0), from, units("1"), set, sigs}},
 		{t.remote, m, t.dep.Minter, "updateValidatorSet", []any{set, set, sigs}},
 		{t.remote, m, t.dep.Minter, "queueSetting", []any{one, uint8(3), common.Address{}, units("1"), set, sigs}},
 		{t.remote, m, t.dep.Minter, "migrate", []any{one, t.dep.Tokens[0], set, sigs}},
@@ -674,10 +858,10 @@ func (t *tool) attack() error {
 		{t.local, hu, t.dep.Hub, "claimFees", []any{t.keys.Validators[0].Address}},
 		{t.local, hu, t.dep.Hub, "start", nil},
 		{t.local, hu, t.dep.Hub, "retire", nil},
-		{t.local, custody.ABI, t.dep.Custody, "release", []any{uint8(0), from, units("1")}},
+		{t.local, custody.ABI, t.dep.Custody, "release", []any{uint32(0), from, units("1")}},
 		{t.local, custody.ABI, t.dep.Custody, "payFee", []any{from, units("1")}},
-		{t.local, custody.ABI, t.dep.Custody, "setCap", []any{uint8(0), units("1")}},
-		{t.local, custody.ABI, t.dep.Custody, "setDailyLimit", []any{uint8(0), units("1")}},
+		{t.local, custody.ABI, t.dep.Custody, "setCap", []any{uint32(0), units("1")}},
+		{t.local, custody.ABI, t.dep.Custody, "setDailyLimit", []any{uint32(0), units("1")}},
 		{t.local, custody.ABI, t.dep.Custody, "setController", []any{from}},
 	}
 	bad := 0
@@ -712,18 +896,37 @@ func (t *tool) show() error {
 		}
 		return evmbridge.Units(v)
 	}
-	erc := func(c chain, token, a common.Address) string {
+	erc := func(c chain, token, a common.Address, d uint8) string {
+		if token == (common.Address{}) {
+			return b(c, a)
+		}
 		data, _ := evmbridge.TokenABI().Pack("balanceOf", a)
 		out, err := c.c.CallContract(ctx, ethereum.CallMsg{To: &token, Data: data}, nil)
 		if err != nil || len(out) == 0 {
 			return "-"
 		}
-		return evmbridge.Units(new(big.Int).SetBytes(out))
+		return evmbridge.UnitsOf(new(big.Int).SetBytes(out), d)
+	}
+	h, err := t.hub(key(t.keys.Validators[0].Bridge))
+	if err != nil {
+		return err
+	}
+	list, err := h.Listed(ctx)
+	if err != nil {
+		return err
 	}
 	u := crypto.PubkeyToAddress(key(t.keys.User).PublicKey)
-	fmt.Printf("user     %s\n  SteemVM %s STEEM, %s SBD\n  remote  %s gas, %s wSTEEM, %s wSBD\n", u, b(t.local, u), erc(t.local, sbd, u),
-		b(t.remote, u), erc(t.remote, t.dep.Tokens[0], u), erc(t.remote, t.dep.Tokens[1], u))
-	fmt.Printf("custody  %s STEEM, %s SBD\n", b(t.local, t.dep.Custody), erc(t.local, sbd, t.dep.Custody))
+	fmt.Printf("user %s, other chain's gas %s\n", u, b(t.remote, u))
+	fmt.Printf("%-8s %24s %24s %24s %24s\n", "token", "user on SteemVM", "user on the other", "custody", "vault")
+	for id := range uint32(len(list) + 20) { //nolint:gosec // small
+		x, ok := list[id]
+		if !ok {
+			continue
+		}
+		d := x.Info.Decimals
+		fmt.Printf("%-8s %24s %24s %24s %24s\n", x.Info.Symbol, erc(t.local, x.SvmToken, u, d), erc(t.remote, x.RemoteToken, u, d),
+			erc(t.local, x.SvmToken, t.dep.Custody, d), erc(t.remote, x.RemoteToken, t.dep.Vault, d))
+	}
 	for _, v := range t.keys.Validators {
 		fmt.Printf("%s %s  remote gas %s, bridge key %s STEEM\n", v.Name, v.Address, b(t.remote, v.Address), b(t.local, crypto.PubkeyToAddress(key(v.Bridge).PublicKey)))
 	}
@@ -837,7 +1040,7 @@ func (t *tool) drill() error {
 				}
 			}
 		}
-		data, err := evmbridge.MinterABI().Pack("deliver", id, uint8(0), to, amount,
+		data, err := evmbridge.MinterABI().Pack("deliver", id, uint32(0), to, amount,
 			evmbridge.ValidatorSet{Nonce: v.Active.Nonce, Signers: v.Active.Signers, Weights: v.Active.Weights}, sigs)
 		if err != nil {
 			return err

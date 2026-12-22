@@ -4,6 +4,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"math/big"
 	"os"
 	"time"
 
@@ -17,6 +18,7 @@ import (
 	slashingtypes "github.com/cosmos/cosmos-sdk/x/slashing/types"
 	stakingkeeper "github.com/cosmos/cosmos-sdk/x/staking/keeper"
 	stakingtypes "github.com/cosmos/cosmos-sdk/x/staking/types"
+	"github.com/ethereum/go-ethereum/common"
 
 	"steemvm/app"
 	bridgetypes "steemvm/x/oracle/bridge/types"
@@ -37,6 +39,12 @@ type testnetPlan struct {
 		Address string `json:"address"`
 		Coins   string `json:"coins"` // e.g. 1asteem,2asbd
 	} `json:"accounts"`
+	Tokens []struct { // ERC-20s taken from a holder on the copy
+		Token  common.Address `json:"token"`
+		From   common.Address `json:"from"`
+		To     common.Address `json:"to"`
+		Amount string         `json:"amount"`
+	} `json:"tokens"`
 }
 
 // initBridgeTestnet replaces mainnet's validators with the plan's. The first
@@ -98,6 +106,24 @@ func initBridgeTestnet(a *app.App, args valArgs, file string) error {
 		}
 		if err := fund(x.Address, coins); err != nil {
 			return fmt.Errorf("funding %s: %w", x.Address, err)
+		}
+	}
+
+	if len(plan.Tokens) > 0 {
+		mover, ok := any(a).(interface {
+			TestnetTransferERC20(ctx sdk.Context, token, from, to common.Address, amount *big.Int) error
+		})
+		if !ok {
+			return errors.New("only a binary built with -tags bridgetestnet can hand out tokens")
+		}
+		for _, x := range plan.Tokens {
+			amount, ok := new(big.Int).SetString(x.Amount, 10)
+			if !ok {
+				return fmt.Errorf("bad amount %q of token %s", x.Amount, x.Token)
+			}
+			if err := mover.TestnetTransferERC20(ctx, x.Token, x.From, x.To, amount); err != nil {
+				return fmt.Errorf("token %s: %w", x.Token, err)
+			}
 		}
 	}
 
