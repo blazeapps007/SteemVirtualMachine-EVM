@@ -20,7 +20,7 @@ import (
 
 var (
 	domainType   = typeHash("EIP712Domain(string name,string version,uint256 chainId,address verifyingContract)")
-	deliverType  = typeHash("Deliver(uint256 id,uint8 asset,address to,uint256 amount)")
+	deliverType  = typeHash("Deliver(uint256 id,uint32 asset,address to,uint256 amount)")
 	setType      = typeHash("UpdateValidatorSet(uint64 nonce,address[] signers,uint16[] weights)")
 	actionType   = typeHash("Action(uint256 nonce,uint8 kind,address target,uint256 value)")
 	registerType = typeHash("RegisterBridgeKey(address operator,address bridgeKey,uint256 nonce)")
@@ -69,7 +69,7 @@ func Digest(domain, structHash common.Hash) common.Hash {
 	return crypto.Keccak256Hash([]byte{0x19, 0x01}, domain[:], structHash[:])
 }
 
-func HashDeliver(id *big.Int, asset uint8, to common.Address, amount *big.Int) common.Hash {
+func HashDeliver(id *big.Int, asset uint32, to common.Address, amount *big.Int) common.Hash {
 	return hashWords(deliverType, id, uint64(asset), to, amount)
 }
 
@@ -101,6 +101,27 @@ var setArgs = func() abi.Arguments {
 	}
 	return abi.Arguments{mk("uint64"), mk("address[]"), mk("uint16[]")}
 }()
+
+var tokenArgs = func() abi.Arguments {
+	ty, err := abi.NewType("tuple", "", []abi.ArgumentMarshaling{
+		{Name: "chainId", Type: "uint64"}, {Name: "token", Type: "address"}, {Name: "decimals", Type: "uint8"},
+		{Name: "name", Type: "string"}, {Name: "symbol", Type: "string"},
+		{Name: "cap", Type: "uint256"}, {Name: "dailyLimit", Type: "uint256"}, {Name: "minAmount", Type: "uint256"},
+	})
+	if err != nil {
+		panic(err)
+	}
+	return abi.Arguments{{Type: ty}}
+}()
+
+// TokenHash is what validators sign to list a token. It covers every field.
+func TokenHash(t Token) common.Hash {
+	b, err := tokenArgs.Pack(t)
+	if err != nil {
+		panic("evmbridge: packing a token: " + err.Error())
+	}
+	return crypto.Keccak256Hash(b)
+}
 
 // SetHash is what the BNB contract stores for a set.
 func SetHash(s ValidatorSet) common.Hash {

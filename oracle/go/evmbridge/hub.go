@@ -25,12 +25,13 @@ type Hub struct {
 	key     *ecdsa.PrivateKey // bridge key
 	Self    common.Address
 
-	Addr, Sets, Rpcs, Custody common.Address
-	RemoteChainID             uint64
+	Addr, Sets, Rpcs, Tokens, Custody common.Address
+	RemoteChainID                     uint64
 
 	sendMu sync.Mutex
 	setMu  sync.Mutex
 	sets   map[common.Hash]SetData
+	infos  map[uint32]Token // a described token never changes
 }
 
 // OpenHub connects and reads the addresses that never change.
@@ -39,14 +40,14 @@ func OpenHub(ctx context.Context, nodeEVM string, hub common.Address, key *ecdsa
 	if err != nil {
 		return nil, fmt.Errorf("SteemVM EVM RPC %s: %w", nodeEVM, err)
 	}
-	h := &Hub{c: c, key: key, Self: crypto.PubkeyToAddress(key.PublicKey), Addr: hub, sets: map[common.Hash]SetData{}}
+	h := &Hub{c: c, key: key, Self: crypto.PubkeyToAddress(key.PublicKey), Addr: hub, sets: map[common.Hash]SetData{}, infos: map[uint32]Token{}}
 	if h.chainID, err = c.ChainID(ctx); err != nil {
 		return nil, fmt.Errorf("SteemVM EVM RPC %s: %w", nodeEVM, err)
 	}
 	for _, f := range []struct {
 		name string
 		to   *common.Address
-	}{{"sets", &h.Sets}, {"rpcs", &h.Rpcs}, {"custody", &h.Custody}} {
+	}{{"sets", &h.Sets}, {"rpcs", &h.Rpcs}, {"tokens", &h.Tokens}, {"custody", &h.Custody}} {
 		if *f.to, err = read1[common.Address](ctx, c, &hubABI, hub, nil, f.name); err != nil {
 			return nil, fmt.Errorf("bridge hub %s: %w", hub, err)
 		}
@@ -229,12 +230,67 @@ func (h *Hub) StakesAt(ctx context.Context, block *big.Int) ([]Stake, error) {
 	return stakes, nil
 }
 
+func tokensRead[T any](ctx context.Context, h *Hub, method string, args ...any) (T, error) {
+	return read1[T](ctx, h.c, &tokensABI, h.Tokens, nil, method, args...)
+}
+
+// Listed returns every token the bridge accepts, closed ones too.
+func (h *Hub) Listed(ctx context.Context) (map[uint32]TokenRow, error) {
+	list, err := tokensRead[[]listedToken](ctx, h, "listed")
+	if err != nil {
+		return nil, err
+	}
+	m := make(map[uint32]TokenRow, len(list))
+	for _, x := range list {
+		m[x.Asset] = x.Row
+	}
+	return m, nil
+}
+
+// TokenInfo is a token's description, listed or not.
+func (h *Hub) TokenInfo(ctx context.Context, asset uint32) (Token, error) {
+	h.setMu.Lock()
+	t, ok := h.infos[asset]
+	h.setMu.Unlock()
+	if ok {
+		return t, nil
+	}
+	row, err := tokensRead[TokenRow](ctx, h, "token", asset)
+	if err != nil {
+		return Token{}, err
+	}
+	h.setMu.Lock()
+	h.infos[asset] = row.Info
+	h.setMu.Unlock()
+	return row.Info, nil
+}
+
+// Amount prints an amount with its token, for people.
+func (h *Hub) Amount(ctx context.Context, asset uint32, v *big.Int) string {
+	t, err := h.TokenInfo(ctx, asset)
+	if err != nil {
+		return fmt.Sprintf("%s units of token %d", v, asset)
+	}
+	return UnitsOf(v, t.Decimals) + " " + t.Symbol
+}
+
 // errNotMined means a transaction was sent and didn't show up in time.
 var errNotMined = errors.New("transaction not mined in time")
 
 // Send simulates a call to a SteemVM contract, sends it with the bridge key and
 // waits for it. A call that would fail is never sent, so it costs nothing.
 func (h *Hub) Send(ctx context.Context, a *abi.ABI, to common.Address, method string, args ...any) error {
+	return h.sendGas(ctx, 250_000, a, to, method, args...)
+}
+
+// listingGas is what the vote that completes a listing needs on top: it creates
+// the wrapped token.
+const listingGas = 2_500_000
+
+// sendGas is Send with a spare amount of gas on top of the estimate. The vote that
+// reaches 7500 does more work than the ones before it, and it may turn out to be
+// ours after the estimate.
+func (h *Hub) sendGas(ctx context.Context, spare uint64, a *abi.ABI, to common.Address, method string, args ...any) error {
 	data, err := a.Pack(method, args...)
 	if err != nil {
 		return fmt.Errorf("%s: %w", method, err)
@@ -242,7 +298,7 @@ func (h *Hub) Send(ctx context.Context, a *abi.ABI, to common.Address, method st
 	h.sendMu.Lock()
 	defer h.sendMu.Unlock()
 	for try := 0; ; try++ {
-		err := h.sendOnce(ctx, to, method, data)
+		err := h.sendOnce(ctx, spare, to, method, data)
 		if err == nil || try == 5 || !nonceClash(err) || !sleep(ctx, 4*time.Second) {
 			return err
 		}
@@ -260,14 +316,12 @@ func nonceClash(err error) bool {
 	return false
 }
 
-func (h *Hub) sendOnce(ctx context.Context, to common.Address, method string, data []byte) error {
+func (h *Hub) sendOnce(ctx context.Context, spare uint64, to common.Address, method string, data []byte) error {
 	gas, err := h.c.EstimateGas(ctx, ethereum.CallMsg{From: h.Self, To: &to, Data: data})
 	if err != nil {
 		return fmt.Errorf("%s: %w", method, explain(err))
 	}
-	// The vote that reaches 7500 does more work than the ones before it, and it may
-	// turn out to be ours after the estimate.
-	gas += gas/2 + 250_000
+	gas += gas/2 + spare
 	price, err := h.c.SuggestGasPrice(ctx)
 	if err != nil {
 		return err

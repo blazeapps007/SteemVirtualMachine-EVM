@@ -10,6 +10,7 @@ package evmbridge
 import (
 	"bytes"
 	"context"
+	"encoding/binary"
 	"fmt"
 	"math/big"
 	"strings"
@@ -28,9 +29,9 @@ const (
 	PauseThreshold     = 6700
 	FastUnpauseWeight  = 9000
 	WeightTolerance    = 50
-	AssetSTEEM         = uint8(0)
-	AssetSBD           = uint8(1)
-	assetCount         = 2
+	AssetSTEEM         = uint32(0)
+	AssetSBD           = uint32(1)
+	AssetSHERPA        = uint32(2)
 	KindPause          = uint8(1)
 	KindUnpause        = uint8(2)
 	KindSetCap         = uint8(3)
@@ -39,6 +40,8 @@ const (
 	KindAddRelayer     = uint8(6)
 	KindRemoveRelayer  = uint8(7)
 	KindMigrate        = uint8(8)
+	KindAddToken       = uint8(9)
+	KindSetTokenOpen   = uint8(10)
 	KindRelayerBalance = uint8(20)
 	KindRelayReward    = uint8(21)
 	KindAddRPC         = uint8(22)
@@ -56,6 +59,7 @@ const (
 var kindNames = map[uint8]string{
 	KindPause: "pause", KindUnpause: "unpause", KindSetCap: "set-cap", KindSetDailyLimit: "set-daily-limit",
 	KindSetMinAmount: "set-min-amount", KindAddRelayer: "add-relayer", KindRemoveRelayer: "remove-relayer",
+	KindAddToken: "add-token", KindSetTokenOpen: "set-token-open",
 	KindMigrate: "migrate", KindRelayerBalance: "set-relayer-min-balance", KindRelayReward: "set-relay-reward",
 	KindAddRPC: "add-rpc", KindRemoveRPC: "remove-rpc",
 }
@@ -69,14 +73,7 @@ func KindName(k uint8) string {
 }
 
 // remoteKind reports whether an action has to be carried to BNB.
-func remoteKind(k uint8) bool { return k >= KindPause && k <= KindMigrate }
-
-func assetName(a uint8) string {
-	if a == AssetSTEEM {
-		return "STEEM"
-	}
-	return "SBD"
-}
+func remoteKind(k uint8) bool { return k >= KindPause && k <= KindSetTokenOpen }
 
 // The structs below have the exact field order of the contracts' tuples, which
 // the ABI decoder needs.
@@ -117,7 +114,7 @@ func (s SetData) weightOf(signer common.Address) uint16 {
 }
 
 type Withdrawal struct {
-	Asset     uint8
+	Asset     uint32
 	Sender    common.Address
 	To        common.Address
 	CreatedAt uint64
@@ -130,14 +127,14 @@ type Withdrawal struct {
 type ReturnFact struct {
 	Minter common.Address
 	Number *big.Int
-	Asset  uint8
+	Asset  uint32
 	Sender common.Address
 	To     common.Address
 	Amount *big.Int
 }
 
 type ReturnState struct {
-	Asset       uint8
+	Asset       uint32
 	To          common.Address
 	Paid        bool
 	FinalizedAt uint64
@@ -169,6 +166,46 @@ type RelayerInfo struct {
 	OpenNonce *big.Int
 }
 
+// Token is one entry of the token list, as validators vote on it: its home
+// chain and its address there, plus its first limits.
+type Token struct {
+	ChainId    uint64         //nolint:revive,staticcheck // must match the ABI field name
+	Token      common.Address // zero = STEEM itself
+	Decimals   uint8
+	Name       string
+	Symbol     string
+	Cap        *big.Int
+	DailyLimit *big.Int
+	MinAmount  *big.Int
+}
+
+type TokenRow struct {
+	Info        Token
+	SvmToken    common.Address
+	RemoteToken common.Address
+	MinAmount   *big.Int
+	Listed      bool
+	Open        bool
+}
+
+type listedToken struct {
+	Asset uint32
+	Row   TokenRow
+}
+
+// assetState is what BNB holds of one token: the supply of a wrapped token, or
+// what's locked of a token whose home is BNB.
+type assetState struct {
+	Asset  uint32
+	Token  common.Address
+	Amount *big.Int
+}
+
+// assetTarget is an asset as the target of an action.
+func assetTarget(asset uint32) common.Address { return common.BigToAddress(bigU(uint64(asset))) }
+
+func targetAsset(a common.Address) uint32 { return binary.BigEndian.Uint32(a[16:]) }
+
 type RPC struct {
 	Provider string
 	Url      string //nolint:revive,staticcheck // must match the ABI field name
@@ -177,7 +214,7 @@ type RPC struct {
 
 type Delivery struct {
 	Id          *big.Int //nolint:revive,staticcheck // must match the ABI field name
-	Asset       uint8
+	Asset       uint32
 	To          common.Address
 	Relayer     common.Address
 	BlockNumber uint64
@@ -185,7 +222,7 @@ type Delivery struct {
 }
 
 type Return struct {
-	Asset       uint8
+	Asset       uint32
 	Sender      common.Address
 	To          common.Address
 	BlockNumber uint64
@@ -204,10 +241,12 @@ var (
 	hubABI     = mustABI(shared.HubABI)
 	setsABI    = mustABI(shared.SetsABI)
 	rpcsABI    = mustABI(shared.RpcsABI)
+	tokensABI  = mustABI(shared.TokensABI)
 	custodyABI = mustABI(shared.CustodyABI)
+	vaultABI   = mustABI(shared.VaultABI)
 	minterABI  = mustABI(shared.MinterABI)
 	tokenABI   = mustABI(shared.TokenABI)
-	allABIs    = []abi.ABI{hubABI, setsABI, rpcsABI, custodyABI, minterABI, tokenABI}
+	allABIs    = []abi.ABI{hubABI, setsABI, rpcsABI, tokensABI, custodyABI, vaultABI, minterABI, tokenABI}
 )
 
 type caller interface {
@@ -292,8 +331,10 @@ func revertName(err error) (string, []byte) {
 	return "", nil
 }
 
-// HubABI, MinterABI and TokenABI are for tools that call the contracts.
+// These are for tools that call the contracts.
 func HubABI() abi.ABI    { return hubABI }
+func TokensABI() abi.ABI { return tokensABI }
+func VaultABI() abi.ABI  { return vaultABI }
 func MinterABI() abi.ABI { return minterABI }
 func TokenABI() abi.ABI  { return tokenABI }
 

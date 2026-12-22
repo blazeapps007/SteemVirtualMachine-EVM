@@ -79,6 +79,30 @@ func TestUnits(t *testing.T) {
 	}
 }
 
+func TestUnitsOf(t *testing.T) {
+	v, err := ParseUnitsOf("1234.05", 6)
+	require.NoError(t, err)
+	require.Equal(t, int64(1234050000), v.Int64())
+	require.Equal(t, "1234.05", UnitsOf(v, 6))
+	v, err = ParseUnitsOf("7", 0)
+	require.NoError(t, err)
+	require.Equal(t, "7", UnitsOf(v, 0))
+	_, err = ParseUnitsOf("1.0000001", 6)
+	require.Error(t, err)
+}
+
+func TestTokenNames(t *testing.T) {
+	require.Equal(t, uint32(70000), targetAsset(assetTarget(70000)))
+	chain, a, ok := parseTokenID("56:0x55d398326f99059fF775485246999027B3197955")
+	require.True(t, ok)
+	require.Equal(t, uint64(56), chain)
+	require.Equal(t, common.HexToAddress("0x55d398326f99059fF775485246999027B3197955"), a)
+	for _, s := range []string{"sherpa", "56", "56:sherpa", "x:0x55d398326f99059fF775485246999027B3197955"} {
+		_, _, ok := parseTokenID(s)
+		require.False(t, ok, s)
+	}
+}
+
 func TestStore(t *testing.T) {
 	dir, hub := t.TempDir(), addr(5)
 	st, err := openStore(dir, hub)

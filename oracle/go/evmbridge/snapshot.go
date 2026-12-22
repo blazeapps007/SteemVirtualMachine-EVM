@@ -32,10 +32,20 @@ type remoteState struct {
 	Paused     bool
 	MigratedTo common.Address
 	Previous   common.Address
-	Supply     [assetCount]*big.Int
+	Assets     []assetState
 	Returns    []Return
 	Deliveries []Delivery
 	Actions    []carriedAction
+}
+
+// asset is what BNB reported about one token; nil if it doesn't list it.
+func (s *remoteState) asset(id uint32) *assetState {
+	for i := range s.Assets {
+		if s.Assets[i].Asset == id {
+			return &s.Assets[i]
+		}
+	}
+	return nil
 }
 
 type cursors struct {
@@ -45,18 +55,17 @@ type cursors struct {
 
 // minterSnapshot is BridgeMinter.Snapshot.
 type minterSnapshot struct {
-	SetNonce    uint64
-	SetBlock    uint64
-	SetCarrier  common.Address
-	SetHash     [32]byte
-	Paused      bool
-	MigratedTo  common.Address
-	Previous    common.Address
-	SupplySteem *big.Int
-	SupplySbd   *big.Int
-	Returned    []Return
-	Deliveries  []Delivery
-	Actions     []struct {
+	SetNonce   uint64
+	SetBlock   uint64
+	SetCarrier common.Address
+	SetHash    [32]byte
+	Paused     bool
+	MigratedTo common.Address
+	Previous   common.Address
+	Assets     []assetState
+	Returned   []Return
+	Deliveries []Delivery
+	Actions    []struct {
 		Nonce       *big.Int
 		Relayer     common.Address
 		BlockNumber uint64
@@ -84,7 +93,7 @@ func readRemote(ctx context.Context, c *ethclient.Client, minter common.Address,
 	}
 	s.SetNonce, s.SetBlock, s.SetHash, s.SetCarrier = v.SetNonce, v.SetBlock, v.SetHash, v.SetCarrier
 	s.Paused, s.MigratedTo, s.Previous = v.Paused, v.MigratedTo, v.Previous
-	s.Supply = [assetCount]*big.Int{v.SupplySteem, v.SupplySbd}
+	s.Assets = v.Assets
 	s.Returns, s.Deliveries = v.Returned, v.Deliveries
 	for _, x := range v.Actions {
 		if x.Relayer != (common.Address{}) {

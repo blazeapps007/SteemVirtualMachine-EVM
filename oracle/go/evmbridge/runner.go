@@ -61,7 +61,8 @@ type Runner struct {
 	operator common.Address
 	store    *store
 
-	view *View
+	view   *View
+	tokens map[uint32]TokenRow // the listed tokens
 
 	nextWithdrawal uint64
 	openWithdraw   map[uint64]Withdrawal
@@ -193,8 +194,12 @@ func (r *Runner) pass(ctx context.Context, remoteAt *time.Time) error {
 	if err != nil {
 		return err
 	}
-	r.view = v
-	r.shareView(v)
+	tokens, err := r.hub.Listed(ctx)
+	if err != nil {
+		return err
+	}
+	r.view, r.tokens = v, tokens
+	r.shareView(v, tokens)
 	if v.Retired {
 		return errors.New("the hub is retired")
 	}
@@ -436,9 +441,9 @@ func finished(a Action) bool {
 		return true
 	}
 	switch a.Kind {
-	case KindPause, KindAddRelayer, KindRemoveRelayer, KindMigrate:
+	case KindPause, KindAddRelayer, KindRemoveRelayer, KindMigrate, KindAddToken:
 		return a.Carried
-	case KindUnpause, KindSetMinAmount:
+	case KindUnpause, KindSetMinAmount, KindSetTokenOpen:
 		return a.Carried && a.Applied
 	case KindSetCap, KindSetDailyLimit: // a raise still has to be finished on BNB after its wait
 		return a.Carried && a.Applied && age > 8*24*time.Hour
@@ -448,8 +453,8 @@ func finished(a Action) bool {
 
 func unix(t uint64) time.Time { return time.Unix(int64(t), 0) } //nolint:gosec // block times fit
 
-// signActions approves relayers joining and leaving. Everything else (limits,
-// RPC addresses, unpausing, migration) needs the operator's command.
+// signActions approves relayers joining and leaving. Everything else (tokens,
+// limits, RPC addresses, unpausing, migration) needs the operator's command.
 func (r *Runner) signActions(ctx context.Context) error {
 	for _, n := range sortedKeys(r.openActions) {
 		a := r.openActions[n]
@@ -578,8 +583,8 @@ func (r *Runner) readBNB(ctx context.Context) error {
 	return errors.Join(errs...)
 }
 
-// checkHealth compares both chains. More tokens on BNB than are locked, or a
-// delivery nobody asked for, means someone else signs with our keys or a
+// checkHealth compares both chains. More wrapped tokens than are locked on the
+// token's home chain, or a delivery nobody asked for, means someone else signs with our keys or a
 // contract is broken: stop signing at once and vote to pause.
 func (r *Runner) checkHealth(ctx context.Context, a *agreed) error {
 	for _, d := range a.Recent {
@@ -595,24 +600,41 @@ func (r *Runner) checkHealth(ctx context.Context, a *agreed) error {
 			}
 		}
 		if w.Amount == nil || w.Asset != d.Asset || w.To != d.To || w.Amount.Cmp(d.Amount) != 0 {
-			return r.alarm(fmt.Sprintf("BNB delivered %s %s to %s as transfer %s, which SteemVM never requested",
-				Units(d.Amount), assetName(d.Asset), d.To, d.Id))
+			return r.alarm(fmt.Sprintf("BNB delivered %s to %s as transfer %s, which SteemVM never requested",
+				r.hub.Amount(ctx, d.Asset, d.Amount), d.To, d.Id))
 		}
 	}
 	var trouble string
-	for asset := range uint8(assetCount) {
-		locked, err := custodyRead[*big.Int](ctx, r.hub, "locked", asset)
+	for id, t := range r.tokens {
+		here, err := r.hub.held(ctx, id, t) // newer than the BNB read, so a payout can't look like a shortfall
 		if err != nil {
 			return err
 		}
-		over := 0
+		over, wrong := 0, 0
+		var there *big.Int
 		for _, s := range a.States {
-			if s.Supply[asset].Cmp(locked) > 0 {
+			x := s.asset(id)
+			if x == nil { // that provider is behind
+				continue
+			}
+			there = x.Amount
+			if x.Token != t.RemoteToken {
+				wrong++
+			}
+			minted, locked := x.Amount, here
+			if t.Info.ChainId == r.hub.RemoteChainID {
+				minted, locked = here, x.Amount
+			}
+			if minted.Cmp(locked) > 0 {
 				over++
 			}
 		}
 		if over >= 2 {
-			trouble = fmt.Sprintf("BNB has %s w%s but only %s %s are locked", Units(a.States[0].Supply[asset]), assetName(asset), Units(locked), assetName(asset))
+			trouble = fmt.Sprintf("more %s was minted than is locked: %s on SteemVM, %s on BNB", t.Info.Symbol,
+				UnitsOf(here, t.Info.Decimals), UnitsOf(there, t.Info.Decimals))
+		}
+		if wrong >= 2 {
+			trouble = fmt.Sprintf("BNB uses another contract for %s than SteemVM's list", t.Info.Symbol)
 		}
 	}
 	// A payout can land between the two reads, so this has to hold three times.
@@ -624,6 +646,15 @@ func (r *Runner) checkHealth(ctx context.Context, a *agreed) error {
 		return nil
 	}
 	return r.alarm(trouble)
+}
+
+// held is what SteemVM holds of a token: what's locked, or the supply of a
+// wrapped one.
+func (h *Hub) held(ctx context.Context, asset uint32, t TokenRow) (*big.Int, error) {
+	if t.Info.ChainId == h.RemoteChainID {
+		return read1[*big.Int](ctx, h.c, &tokenABI, t.SvmToken, nil, "totalSupply")
+	}
+	return custodyRead[*big.Int](ctx, h, "locked", asset)
 }
 
 func (r *Runner) alarm(why string) error {
@@ -685,6 +716,9 @@ func (r *Runner) confirmReturns(ctx context.Context) error {
 		for _, n := range sortedKeys(t.returns) {
 			x := t.returns[n]
 			key := fmt.Sprintf("return %s %d", t.minter, n)
+			if _, ok := r.tokens[x.Asset]; !ok { // BNB listed it a moment ago; SteemVM follows once that's confirmed
+				continue
+			}
 			if !r.todo(key) {
 				continue
 			}
@@ -702,7 +736,7 @@ func (r *Runner) confirmReturns(ctx context.Context) error {
 				break
 			}
 		}
-		errs = append(errs, confirmBatch(ctx, r, "confirmReturns", "bridge: confirmed returns from BNB", facts, keys))
+		errs = append(errs, confirmBatch(ctx, r, 250_000, "confirmReturns", "bridge: confirmed returns from BNB", facts, keys))
 	}
 	return errors.Join(errs...)
 }
@@ -735,12 +769,13 @@ func (r *Runner) confirmDeliveries(ctx context.Context) error {
 				break
 			}
 		}
-		errs = append(errs, confirmBatch(ctx, r, "confirmDeliveries", "bridge: confirmed deliveries on BNB", facts, keys))
+		errs = append(errs, confirmBatch(ctx, r, 250_000, "confirmDeliveries", "bridge: confirmed deliveries on BNB", facts, keys))
 	}
 	return errors.Join(errs...)
 }
 
 func (r *Runner) confirmActions(ctx context.Context) error {
+	spare := uint64(250_000)
 	var facts []CarriedFact
 	var keys []string
 	for _, t := range r.tracks {
@@ -757,22 +792,53 @@ func (r *Runner) confirmActions(ctx context.Context) error {
 					continue
 				}
 			}
+			if a.Kind == KindAddToken {
+				if err := r.checkAdded(ctx, targetAsset(a.Target), t.last.States); err != nil {
+					r.logEvery("added", time.Minute, "bridge: not confirming a new token", err)
+					continue
+				}
+				spare += listingGas
+			}
 			key := fmt.Sprintf("carried %d", x.Nonce)
 			if r.todo(key) {
 				facts, keys = append(facts, CarriedFact{bigU(x.Nonce), x.Relayer}), append(keys, key)
 			}
 		}
 	}
-	return confirmBatch(ctx, r, "confirmActions", "bridge: confirmed actions on BNB", facts, keys)
+	return confirmBatch(ctx, r, spare, "confirmActions", "bridge: confirmed actions on BNB", facts, keys)
+}
+
+// checkAdded makes sure BNB uses the token contract SteemVM is about to record.
+func (r *Runner) checkAdded(ctx context.Context, asset uint32, states []*remoteState) error {
+	info, err := r.hub.TokenInfo(ctx, asset)
+	if err != nil {
+		return err
+	}
+	want := info.Token
+	if info.ChainId != r.hub.RemoteChainID {
+		if want, err = tokensRead[common.Address](ctx, r.hub, "wrappedAt", asset); err != nil {
+			return err
+		}
+	}
+	same := 0
+	for _, s := range states {
+		if x := s.asset(asset); x != nil && x.Token == want {
+			same++
+		}
+	}
+	if same < 2 {
+		return fmt.Errorf("%s (token %d) should be at %s on BNB, but %d of %d providers show that", info.Symbol, asset, want, same, len(states))
+	}
+	return nil
 }
 
 // confirmBatch reports several facts in one transaction. If the batch is
 // refused, each goes alone, so one bad record can't block the others.
-func confirmBatch[T any](ctx context.Context, r *Runner, method, msg string, facts []T, keys []string) error {
+func confirmBatch[T any](ctx context.Context, r *Runner, spare uint64, method, msg string, facts []T, keys []string) error {
 	if len(facts) == 0 {
 		return nil
 	}
-	err := r.hub.Send(ctx, &hubABI, r.hub.Addr, method, facts)
+	err := r.hub.sendGas(ctx, spare, &hubABI, r.hub.Addr, method, facts)
 	if err == nil {
 		r.mark(keys...)
 		r.log.Info(msg, "count", len(facts), "what", strings.Join(keys, ", "))
@@ -783,7 +849,7 @@ func confirmBatch[T any](ctx context.Context, r *Runner, method, msg string, fac
 	}
 	var errs []error
 	for i := range facts {
-		errs = append(errs, r.report(keys[i], r.hub.Send(ctx, &hubABI, r.hub.Addr, method, facts[i:i+1]), msg, "what", keys[i]))
+		errs = append(errs, r.report(keys[i], r.hub.sendGas(ctx, spare, &hubABI, r.hub.Addr, method, facts[i:i+1]), msg, "what", keys[i]))
 	}
 	return errors.Join(errs...)
 }
@@ -816,7 +882,7 @@ func (r *Runner) payReturns(ctx context.Context) error {
 			err = r.hub.Send(ctx, &hubABI, r.hub.Addr, "payOut", t.minter, bigU(n))
 			switch {
 			case err == nil:
-				r.log.Info("bridge: paid a return", "number", n, "to", st.To, "amount", Units(st.Amount), "asset", assetName(st.Asset))
+				r.log.Info("bridge: paid a return", "number", n, "to", st.To, "amount", r.hub.Amount(ctx, st.Asset, st.Amount))
 				delete(t.returns, n)
 			case isRevert(err, "AlreadyDone"):
 				delete(t.returns, n)
@@ -932,26 +998,31 @@ func indexOf(list []common.Address, a common.Address) int {
 }
 
 // Units prints an 18-decimal amount without trailing zeros.
-func Units(v *big.Int) string {
+func Units(v *big.Int) string { return UnitsOf(v, 18) }
+
+// UnitsOf does so for any number of decimals.
+func UnitsOf(v *big.Int, decimals uint8) string {
 	if v == nil {
 		return "0"
 	}
-	one := big.NewInt(1_000_000_000_000_000_000)
-	q, m := new(big.Int).QuoRem(v, one, new(big.Int))
+	q, m := new(big.Int).QuoRem(v, new(big.Int).Exp(big.NewInt(10), big.NewInt(int64(decimals)), nil), new(big.Int))
 	s := q.String()
 	if m.Sign() != 0 {
-		s += "." + strings.TrimRight(fmt.Sprintf("%018s", m.Abs(m).String()), "0")
+		s += "." + strings.TrimRight(fmt.Sprintf("%0*s", int(decimals), m.Abs(m).String()), "0")
 	}
 	return s
 }
 
 // ParseUnits reads a decimal amount with up to 18 decimals.
-func ParseUnits(s string) (*big.Int, error) {
+func ParseUnits(s string) (*big.Int, error) { return ParseUnitsOf(s, 18) }
+
+// ParseUnitsOf does so for any number of decimals.
+func ParseUnitsOf(s string, decimals uint8) (*big.Int, error) {
 	whole, frac, _ := strings.Cut(strings.TrimSpace(s), ".")
-	if whole == "" || len(frac) > 18 {
-		return nil, fmt.Errorf("%q is not an amount", s)
+	if whole == "" || len(frac) > int(decimals) {
+		return nil, fmt.Errorf("%q is not an amount with up to %d decimals", s, decimals)
 	}
-	v, ok := new(big.Int).SetString(whole+frac+strings.Repeat("0", 18-len(frac)), 10)
+	v, ok := new(big.Int).SetString(whole+frac+strings.Repeat("0", int(decimals)-len(frac)), 10)
 	if !ok || v.Sign() < 0 {
 		return nil, fmt.Errorf("%q is not an amount", s)
 	}

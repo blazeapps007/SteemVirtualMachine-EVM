@@ -33,13 +33,14 @@ var claimMin = big.NewInt(100_000_000_000_000_000)
 // relayView is what the validator loop shares with the relay loop.
 type relayView struct {
 	view        *View
+	tokens      map[uint32]TokenRow
 	withdrawals map[uint64]Withdrawal
 	actions     map[uint64]Action
 }
 
-func (r *Runner) shareView(v *View) {
+func (r *Runner) shareView(v *View, tokens map[uint32]TokenRow) {
 	r.relayMu.Lock()
-	r.relay.view = v
+	r.relay.view, r.relay.tokens = v, tokens
 	r.relayMu.Unlock()
 }
 
@@ -123,7 +124,7 @@ func (l *relayLoop) pass() error {
 	}
 	var errs []error
 	if l.v.member(l.hub.Self) && !alarmed {
-		errs = append(errs, l.membership(s.actions), l.dropUnbonded(), l.startSetUpdate(), l.applyVotes(s.actions), l.claim())
+		errs = append(errs, l.membership(s.actions), l.dropUnbonded(), l.startSetUpdate(), l.applyVotes(s), l.claim())
 	}
 	me := l.relayers[l.operator]
 	if !l.cfg.Relayer || (me.Status != relayerListed && me.Status != relayerPending) {
@@ -290,17 +291,17 @@ func (l *relayLoop) startSetUpdate() error {
 }
 
 // applyVotes puts passed votes into effect on SteemVM.
-func (l *relayLoop) applyVotes(actions map[uint64]Action) error {
+func (l *relayLoop) applyVotes(s relayView) error {
 	pausedAt, err := hubRead[uint64](l.ctx, l.hub, "pausedAt")
 	if err != nil {
 		return err
 	}
 	var errs []error
-	for _, n := range sortedKeys(actions) {
-		a := actions[n]
+	for _, n := range sortedKeys(s.actions) {
+		a := s.actions[n]
 		key := fmt.Sprintf("apply %d", n)
 		switch a.Kind {
-		case KindPause, KindAddRelayer, KindRemoveRelayer, KindMigrate:
+		case KindPause, KindAddRelayer, KindRemoveRelayer, KindMigrate, KindAddToken:
 			continue // nothing to apply here
 		}
 		if a.PassedAt == 0 || a.Applied || !l.due(key) || !l.myTurn(key, unix(a.PassedAt)) {
@@ -311,9 +312,9 @@ func (l *relayLoop) applyVotes(actions map[uint64]Action) error {
 			if err != nil {
 				return err
 			}
-			if raise && (!a.Carried || pausedAt >= a.PassedAt) {
-				// BNB first, so nothing is locked for a transfer BNB would refuse. And a
-				// pause cancels the raises before it.
+			if raise && ((!a.Carried && !l.fromRemote(s, a)) || pausedAt >= a.PassedAt) {
+				// The chain that pays out goes first, so nothing is locked for a transfer it
+				// would refuse: BNB for tokens from SteemVM. A pause cancels the raises before it.
 				continue
 			}
 		}
@@ -330,12 +331,17 @@ func (l *relayLoop) applyVotes(actions map[uint64]Action) error {
 	return errors.Join(errs...)
 }
 
+// fromRemote reports whether an action is about a token whose home is BNB.
+func (l *relayLoop) fromRemote(s relayView, a Action) bool {
+	return s.tokens[targetAsset(a.Target)].Info.ChainId == l.hub.RemoteChainID
+}
+
 func (l *relayLoop) raises(a Action) (bool, error) {
 	method := "capOf"
 	if a.Kind == KindSetDailyLimit {
 		method = "dailyLimitOf"
 	}
-	cur, err := custodyRead[*big.Int](l.ctx, l.hub, method, a.Target[19])
+	cur, err := custodyRead[*big.Int](l.ctx, l.hub, method, targetAsset(a.Target))
 	if err != nil {
 		return false, err
 	}
@@ -416,6 +422,12 @@ func (l *relayLoop) jobs(me RelayerInfo, s relayView, alarmed bool) ([]job, erro
 		a := s.actions[n]
 		if a.PassedAt == 0 || a.Carried || !remoteKind(a.Kind) {
 			continue
+		}
+		if (a.Kind == KindSetCap || a.Kind == KindSetDailyLimit) && !a.Applied && l.fromRemote(s, a) {
+			continue // SteemVM pays these out, so it goes first
+		}
+		if a.Kind == KindAddToken && l.v.Paused {
+			continue // BNB lists nothing while paused
 		}
 		own := a.Kind == KindAddRelayer && a.Target == l.operator
 		if !listed && !own {
@@ -499,7 +511,7 @@ func (l *relayLoop) deliverJob(id uint64, w Withdrawal) (*job, error) {
 	}
 	return &job{
 		key: key, since: since, fee: w.Fee,
-		what: fmt.Sprintf("transfer %d (%s %s)", id, Units(w.Amount), assetName(w.Asset)),
+		what: fmt.Sprintf("transfer %d (%s)", id, l.hub.Amount(l.ctx, w.Asset, w.Amount)),
 		needed: func(ctx context.Context, c *ethclient.Client) (bool, common.Address, error) {
 			d, err := read1[bool](ctx, c, &minterABI, l.v.Minter, nil, "delivered", bigU(id))
 			if err != nil || !d {
@@ -609,6 +621,12 @@ func (l *relayLoop) actionJob(n uint64, a Action, self bool) job {
 				return minterABI.Pack("removeRelayer", bigU(n), a.Target, set, sigs)
 			case KindMigrate:
 				return minterABI.Pack("migrate", bigU(n), a.Target, set, sigs)
+			case KindAddToken:
+				t, err := l.hub.TokenInfo(l.ctx, targetAsset(a.Target))
+				if err != nil {
+					return nil, err
+				}
+				return minterABI.Pack("addToken", bigU(n), targetAsset(a.Target), t, set, sigs)
 			}
 			return minterABI.Pack("queueSetting", bigU(n), a.Kind, a.Target, a.Value, set, sigs)
 		},

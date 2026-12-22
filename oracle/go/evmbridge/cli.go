@@ -28,15 +28,22 @@ const Usage = `usage: steem-oracle-go bridge <command>
   actions [--all]                  list open votes
   approve <number>                 vote for an open action
   pause | unpause                  vote to stop or resume both sides
-  set-cap <steem|sbd> <amount>     vote for a new supply cap
-  set-daily-limit <steem|sbd> <amount>
-  set-min <steem|sbd> <amount>     vote for a new minimum transfer
+  tokens                           list the tokens the bridge accepts
+  add-token <chain id> <token address> <cap> <daily limit> <minimum>
+                                   vote to accept a token; the chain id is its home, SteemVM or BNB
+  close-token <token>              vote to stop new transfers away from its home; the way back stays open
+  open-token <token>
+  set-cap <token> <amount>         vote for a new supply cap
+  set-daily-limit <token> <amount>
+  set-min <token> <amount>         vote for a new minimum transfer
   set-relayer-balance <amount>     vote for the gas coin a relayer must hold
   set-relay-reward <amount>        vote for the STEEM paid per set update or setting
   add-rpc <provider> <url>         vote to add a shared RPC address
   remove-rpc <provider> <url>
   migrate <new minter address>     vote to replace the contract on the other chain
   clear-alarm                      let this oracle sign again after an alarm
+
+<token> is a symbol from the list (steem, sbd, sherpa) or <chain id>:<token address>.
 `
 
 // Command runs one operator command.
@@ -69,6 +76,8 @@ func Command(ctx context.Context, cfg Config, args []string, out io.Writer) erro
 		}
 		fmt.Fprintln(out, "started")
 		return nil
+	case "tokens":
+		return listTokens(ctx, h, out)
 	}
 	v, err := h.View(ctx)
 	if err != nil {
@@ -94,10 +103,24 @@ func Command(ctx context.Context, cfg Config, args []string, out io.Writer) erro
 		if err != nil {
 			return err
 		}
+		if a.Kind == KindAddToken {
+			info, err := h.TokenInfo(ctx, targetAsset(a.Target))
+			if err != nil {
+				return err
+			}
+			real, err := inspectToken(ctx, cfg, h, info.ChainId, info.Token)
+			if err != nil {
+				return err
+			}
+			if real.Name != info.Name || real.Symbol != info.Symbol || real.Decimals != info.Decimals || TokenHash(info).Big().Cmp(a.Value) != 0 {
+				return fmt.Errorf("not voting: the contract is %q (%s) with %d decimals, the proposal says %q (%s) with %d",
+					real.Name, real.Symbol, real.Decimals, info.Name, info.Symbol, info.Decimals)
+			}
+		}
 		fmt.Fprintf(out, "voting for action %d: %s\n", n, describe(ctx, h, a))
 		return already(SignAction(ctx, h, cfg.BridgeKey, v.Domain, n, a.Kind, a.Target, a.Value))
 	}
-	kind, target, value, err := proposal(ctx, h, cmd, args)
+	kind, target, value, err := proposal(ctx, cfg, h, cmd, args)
 	if err != nil {
 		return err
 	}
@@ -111,7 +134,7 @@ func Command(ctx context.Context, cfg Config, args []string, out io.Writer) erro
 }
 
 // proposal turns a command into an action.
-func proposal(ctx context.Context, h *Hub, cmd string, args []string) (uint8, common.Address, *big.Int, error) {
+func proposal(ctx context.Context, cfg Config, h *Hub, cmd string, args []string) (uint8, common.Address, *big.Int, error) {
 	none, zero := common.Address{}, new(big.Int)
 	fail := func(err error) (uint8, common.Address, *big.Int, error) { return 0, none, nil, err }
 	want := func(n int) error {
@@ -133,19 +156,36 @@ func proposal(ctx context.Context, h *Hub, cmd string, args []string) (uint8, co
 		if err := want(2); err != nil {
 			return fail(err)
 		}
-		var target common.Address
-		switch strings.ToLower(args[0]) {
-		case "steem":
-		case "sbd":
-			target[19] = AssetSBD
-		default:
-			return fail(fmt.Errorf("%q must be steem or sbd", args[0]))
-		}
-		v, err := ParseUnits(args[1])
+		id, t, err := findToken(ctx, h, args[0])
 		if err != nil {
 			return fail(err)
 		}
-		return map[string]uint8{"set-cap": KindSetCap, "set-daily-limit": KindSetDailyLimit, "set-min": KindSetMinAmount}[cmd], target, v, nil
+		v, err := ParseUnitsOf(args[1], t.Info.Decimals)
+		if err != nil {
+			return fail(err)
+		}
+		return map[string]uint8{"set-cap": KindSetCap, "set-daily-limit": KindSetDailyLimit, "set-min": KindSetMinAmount}[cmd], assetTarget(id), v, nil
+	case "add-token":
+		if err := want(5); err != nil {
+			return fail(err)
+		}
+		id, hash, err := describeToken(ctx, cfg, h, args)
+		if err != nil {
+			return fail(err)
+		}
+		return KindAddToken, assetTarget(id), hash.Big(), nil
+	case "close-token", "open-token":
+		if err := want(1); err != nil {
+			return fail(err)
+		}
+		id, _, err := findToken(ctx, h, args[0])
+		if err != nil {
+			return fail(err)
+		}
+		if cmd == "open-token" {
+			zero.SetInt64(1)
+		}
+		return KindSetTokenOpen, assetTarget(id), zero, nil
 	case "set-relayer-balance", "set-relay-reward":
 		if err := want(1); err != nil {
 			return fail(err)
@@ -245,7 +285,24 @@ func describe(ctx context.Context, h *Hub, a Action) string {
 	name := KindName(a.Kind)
 	switch a.Kind {
 	case KindSetCap, KindSetDailyLimit, KindSetMinAmount:
-		return fmt.Sprintf("%s %s %s", name, assetName(a.Target[19]), Units(a.Value))
+		return name + " " + h.Amount(ctx, targetAsset(a.Target), a.Value)
+	case KindAddToken:
+		t, err := h.TokenInfo(ctx, targetAsset(a.Target))
+		if err != nil {
+			return name + " " + a.Target.Hex()
+		}
+		return fmt.Sprintf("%s %s (%s) %s:%s, %d decimals, cap %s, daily limit %s, minimum %s", name, t.Symbol, t.Name,
+			h.chainName(t.ChainId), t.Token, t.Decimals, UnitsOf(t.Cap, t.Decimals), UnitsOf(t.DailyLimit, t.Decimals), UnitsOf(t.MinAmount, t.Decimals))
+	case KindSetTokenOpen:
+		verb := "close-token "
+		if a.Value.Sign() != 0 {
+			verb = "open-token "
+		}
+		t, err := h.TokenInfo(ctx, targetAsset(a.Target))
+		if err != nil {
+			return verb + a.Target.Hex()
+		}
+		return verb + t.Symbol
 	case KindAddRelayer, KindRemoveRelayer, KindMigrate:
 		return name + " " + a.Target.Hex()
 	case KindRelayerBalance, KindRelayReward:
@@ -339,14 +396,8 @@ func status(ctx context.Context, cfg Config, h *Hub, out io.Writer) error {
 			map[uint8]string{0: "left", 1: "pending", 2: "listed", 3: "leaving"}[i.Status], Units(i.MinFee), Units(i.Owed))
 	}
 
-	remote := NewRemote(h.RemoteChainID, h.Self)
-	rpcs := cfg.RPCs
-	if len(rpcs) == 0 {
-		if rpcs, err = h.RPCList(ctx); err != nil {
-			return err
-		}
-	}
-	if err := remote.Load(rpcs); err != nil {
+	remote, err := openRemote(ctx, cfg, h)
+	if err != nil {
 		return err
 	}
 	a, names, err := remote.snapshot(ctx, v.Minter, cursors{Return: 1}, nil)
@@ -355,12 +406,26 @@ func status(ctx context.Context, cfg Config, h *Hub, out io.Writer) error {
 	}
 	s := a.States[0]
 	fmt.Fprintf(out, "chain %d (from %s): set %d, paused %t\n", h.RemoteChainID, strings.Join(names, " and "), s.SetNonce, s.Paused)
-	for asset := range uint8(assetCount) {
-		locked, err := custodyRead[*big.Int](ctx, h, "locked", asset)
+	tokens, err := h.Listed(ctx)
+	if err != nil {
+		return err
+	}
+	for _, id := range tokenIDs(tokens) {
+		t := tokens[id]
+		here, err := h.held(ctx, id, t)
 		if err != nil {
 			return err
 		}
-		fmt.Fprintf(out, "  %-5s locked %s, minted %s\n", assetName(asset), Units(locked), Units(s.Supply[asset]))
+		there := new(big.Int)
+		if x := s.asset(id); x != nil {
+			there = x.Amount
+		}
+		locked, minted := here, there
+		if t.Info.ChainId == h.RemoteChainID {
+			locked, minted = there, here
+		}
+		fmt.Fprintf(out, "  %-8s from %s: locked %s, minted %s%s\n", t.Info.Symbol, h.chainName(t.Info.ChainId),
+			UnitsOf(locked, t.Info.Decimals), UnitsOf(minted, t.Info.Decimals), closed(t))
 	}
 	return nil
 }

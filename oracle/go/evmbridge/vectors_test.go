@@ -25,6 +25,7 @@ type vectors struct {
 	Comment   string            `json:"_comment"`
 	Apportion []apportionVector `json:"apportion"`
 	Digests   digestVector      `json:"digests"`
+	Token     tokenVector       `json:"token"`
 }
 
 type apportionVector struct {
@@ -35,6 +36,18 @@ type apportionVector struct {
 	Weights       []uint16         `json:"weights"`
 }
 
+type tokenVector struct {
+	ChainID    uint64         `json:"chainId"`
+	Token      common.Address `json:"token"`
+	Decimals   uint8          `json:"decimals"`
+	Name       string         `json:"name"`
+	Symbol     string         `json:"symbol"`
+	Cap        string         `json:"cap"`
+	DailyLimit string         `json:"dailyLimit"`
+	MinAmount  string         `json:"minAmount"`
+	Hash       common.Hash    `json:"hash"`
+}
+
 type digestVector struct {
 	PrivateKey     common.Hash      `json:"privateKey"`
 	Signer         common.Address   `json:"signer"`
@@ -43,7 +56,7 @@ type digestVector struct {
 	LocalChainID   uint64           `json:"localChainId"`
 	Hub            common.Address   `json:"hub"`
 	ID             string           `json:"id"`
-	Asset          uint8            `json:"asset"`
+	Asset          uint32           `json:"asset"`
 	To             common.Address   `json:"to"`
 	Amount         string           `json:"amount"`
 	Nonce          uint64           `json:"nonce"`
@@ -119,6 +132,12 @@ func buildVectors(t *testing.T) vectors {
 	require.NoError(t, err)
 	d.SigV, d.SigR, d.SigS = sig.V, sig.R, sig.S
 	v.Digests = d
+
+	tok := Token{81630, addr(103), 18, "Sherpa", "SHERPA", big.NewInt(3e18), big.NewInt(5e17), big.NewInt(1e15)}
+	v.Token = tokenVector{
+		ChainID: tok.ChainId, Token: tok.Token, Decimals: tok.Decimals, Name: tok.Name, Symbol: tok.Symbol,
+		Cap: tok.Cap.String(), DailyLimit: tok.DailyLimit.String(), MinAmount: tok.MinAmount.String(), Hash: TokenHash(tok),
+	}
 	return v
 }
 
