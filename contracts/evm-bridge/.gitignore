@@ -1,0 +1,6 @@
+lib/
+out/
+cache/
+broadcast/
+testnet/state/
+*.env

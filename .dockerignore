@@ -12,3 +12,9 @@ validator-mnemonic.txt
 oracle/.env
 oracle/.env.*
 !oracle/.env.example
+
+# Solidity dependencies and build output
+contracts/evm-bridge/lib
+contracts/evm-bridge/out
+contracts/evm-bridge/cache
+contracts/evm-bridge/testnet/state
