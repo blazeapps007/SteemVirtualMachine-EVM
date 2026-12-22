@@ -10,10 +10,17 @@ contract InvariantTest is BaseTest {
     uint256 public paidOut;
     uint256[] openIds;
     uint256 confirmed;
+    uint32 usdtId;
+    MockToken usdt;
 
     function setUp() public override {
         super.setUp();
-        bytes4[] memory f = new bytes4[](7);
+        usdt = new MockToken("Tether USD", "USDT", 6);
+        usdt.mint(alice, 1e15);
+        vm.prank(alice);
+        usdt.approve(address(vault), type(uint256).max);
+        usdtId = addToken(T.Token(REMOTE, address(usdt), 6, "Tether USD", "USDT", 20_000e6, 5_000e6, 1e6));
+        bytes4[] memory f = new bytes4[](8);
         f[0] = this.doOut.selector;
         f[1] = this.doDeliver.selector;
         f[2] = this.doReturn.selector;
@@ -21,14 +28,29 @@ contract InvariantTest is BaseTest {
         f[4] = this.doPay.selector;
         f[5] = this.doTime.selector;
         f[6] = this.doLimit.selector;
+        f[7] = this.doDeposit.selector;
         targetSelector(FuzzSelector(address(this), f));
         targetContract(address(this));
     }
 
-    function doOut(uint256 amount, bool useSbd, uint256 fee) public {
+    function doOut(uint256 amount, uint8 which, uint256 fee) public {
         fee = bound(fee, 0, 5 * ONE);
-        if (useSbd) openIds.push(outSbd(alice, bob, bound(amount, ONE / 10, 50 * ONE), fee));
-        else openIds.push(outSteem(alice, bob, bound(amount, ONE, 5_000 * ONE), fee));
+        if (which % 4 == 0) {
+            openIds.push(outSbd(alice, bob, bound(amount, ONE / 10, 50 * ONE), fee));
+        } else if (which % 4 == 1) {
+            openIds.push(outToken(T.SHERPA, alice, bob, bound(amount, 100 * ONE, 500_000 * ONE), fee));
+        } else if (which % 4 == 2) {
+            uint256 have = ERC20(custody.tokenOf(usdtId)).balanceOf(alice);
+            if (have < 1e6) return;
+            openIds.push(outToken(usdtId, alice, bob, bound(amount, 1e6, have < 5_000e6 ? have : 5_000e6), fee));
+        } else {
+            openIds.push(outSteem(alice, bob, bound(amount, ONE, 5_000 * ONE), fee));
+        }
+    }
+
+    function doDeposit(uint256 amount) public {
+        vm.prank(alice);
+        minter.depositTokens(usdtId, bound(amount, 1e6, 5_000e6), alice);
     }
 
     function doDeliver(uint256 pick) public {
@@ -43,13 +65,14 @@ contract InvariantTest is BaseTest {
         confirmDelivery(id, who(0, 1, 2));
     }
 
-    function doReturn(uint256 amount, bool useSbd) public {
-        WrappedToken t = useSbd ? wSBD : wSTEEM;
-        uint256 have = t.balanceOf(bob);
-        amount = bound(amount, useSbd ? ONE / 10 : ONE, useSbd ? 50 * ONE : 5_000 * ONE);
+    function doReturn(uint256 amount, uint8 which) public {
+        uint32 asset = which % 3;
+        T.Token memory t = firstTokens()[asset];
+        uint256 have = WrappedToken(minter.tokenOf(asset)).balanceOf(bob);
+        amount = bound(amount, t.minAmount, t.dailyLimit);
         if (amount > have) return;
         vm.prank(bob);
-        minter.returnTokens(useSbd ? T.SBD : T.STEEM, amount, alice);
+        minter.returnTokens(asset, amount, alice);
     }
 
     function doConfirm() public {

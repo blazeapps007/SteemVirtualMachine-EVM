@@ -467,7 +467,7 @@ contract SetsTest is BaseTest {
             vm.parseJsonUint(json, ".digests.remoteChainId"), vm.parseJsonAddress(json, ".digests.minter")
         );
         bytes32 d = BridgeTypes.digest(
-            dom, BridgeTypes.hashDeliver(id, uint8(vm.parseJsonUint(json, ".digests.asset")), to, amount)
+            dom, BridgeTypes.hashDeliver(id, uint32(vm.parseJsonUint(json, ".digests.asset")), to, amount)
         );
         assertEq(d, vm.parseJsonBytes32(json, ".digests.deliverDigest"));
         assertEq(
@@ -486,6 +486,17 @@ contract SetsTest is BaseTest {
             ),
             vm.parseJsonBytes32(json, ".digests.actionDigest")
         );
+        BridgeTypes.Token memory t = BridgeTypes.Token({
+            chainId: uint64(vm.parseJsonUint(json, ".token.chainId")),
+            token: vm.parseJsonAddress(json, ".token.token"),
+            decimals: uint8(vm.parseJsonUint(json, ".token.decimals")),
+            name: vm.parseJsonString(json, ".token.name"),
+            symbol: vm.parseJsonString(json, ".token.symbol"),
+            cap: vm.parseJsonUint(json, ".token.cap"),
+            dailyLimit: vm.parseJsonUint(json, ".token.dailyLimit"),
+            minAmount: vm.parseJsonUint(json, ".token.minAmount")
+        });
+        assertEq(BridgeTypes.tokenHash(t), vm.parseJsonBytes32(json, ".token.hash"));
         uint256[] memory w = vm.parseJsonUintArray(json, ".digests.setWeights");
         BridgeTypes.ValidatorSet memory set;
         set.nonce = uint64(nonce);

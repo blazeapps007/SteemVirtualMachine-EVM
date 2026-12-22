@@ -367,12 +367,23 @@
       3189
     ],
     "setHash": "0x1c4f4e7c7fd140a59990d6511565cc9699b2621ae1910d3d4f5aea59faf53ee2",
-    "deliverDigest": "0xc73cc2ed4023060b1bbf6380b09654ba64f0846f3370e40abc1c1b6696d9865d",
+    "deliverDigest": "0x0ae6350fbf0a59f7360b64b87922091772f985fc3ba7ed9bfcc4012aced317f6",
     "setDigest": "0x3776e40e1a988fbd1bb549bf37e3efde70f95630da8c94415ea3b2722bc9b712",
     "actionDigest": "0x7774da27f5ffea0a2d6278e0c2f90c85a303145d979a47736e99cc096de3bff3",
     "registerDigest": "0xd7efaccb04c56b3b43ba67ad4e527be29ce6f7ea1565eeb48bbcc7c2428a0846",
     "sigV": 27,
-    "sigR": "0x18eedde2d7325802e02185d7f0f3fc5667f96dbdce4a14405d467c795c6bffbd",
-    "sigS": "0x794c9ffa23e746a5f6f4f9859ae61fa83224c96d8bd0bc8e381fb8d2c361d669"
+    "sigR": "0x98d3b9a67bfc12cbafdf1029b55ceca974ec8de254afd7ffd5c575a80cc3c19e",
+    "sigS": "0x2686ac2d8b4b9731ab86be59514418c548cc90999fbe4c9cb50efb28c85cc315"
+  },
+  "token": {
+    "chainId": 81630,
+    "token": "0x4ac4c1ccc41de54110596dc0e8c70cefd8ac4b99",
+    "decimals": 18,
+    "name": "Sherpa",
+    "symbol": "SHERPA",
+    "cap": "3000000000000000000",
+    "dailyLimit": "500000000000000000",
+    "minAmount": "1000000000000000",
+    "hash": "0x40068ab2857a37f85c823faf496b8e6402e6d7f317f5b64ba1b6f3114ff4bff7"
   }
 }

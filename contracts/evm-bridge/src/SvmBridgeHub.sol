@@ -6,12 +6,14 @@ import {BridgeTypes} from "./lib/BridgeTypes.sol";
 import {SvmBridgeCustody} from "./SvmBridgeCustody.sol";
 import {SvmBridgeSets} from "./SvmBridgeSets.sol";
 import {SvmBridgeRpcs} from "./SvmBridgeRpcs.sol";
+import {SvmBridgeTokens} from "./SvmBridgeTokens.sol";
 
 /// @title The SteemVM side of the bridge: transfers, confirmations, signatures, votes and relayers.
 /// It holds no funds (SvmBridgeCustody does), has no owner and can't be upgraded.
 ///
 /// It creates two helpers: SvmBridgeSets (who the validators are and what they weigh) and SvmBridgeRpcs (the
-/// shared BNB RPC list). Everything is counted against the ACTIVE set: the one the BNB contract holds now.
+/// shared BNB RPC list). SvmBridgeTokens, deployed just before it, holds the accepted tokens. Everything is
+/// counted against the ACTIVE set: the one the BNB contract holds now.
 contract SvmBridgeHub is ReentrancyGuard {
     // ------------------------------------------------------------------ types
 
@@ -27,8 +29,7 @@ contract SvmBridgeHub is ReentrancyGuard {
         address gov;
         uint64 remoteChainId;
         address minter;
-        address[2] remoteTokens; // wSTEEM, wSBD
-        uint256[2] minAmounts;
+        SvmBridgeTokens tokens;
         uint256 raiseDelay; // for RPC additions, reward and balance changes
         uint256 unpauseDelay;
         uint256 setInterval; // least time between validator-set updates
@@ -38,7 +39,7 @@ contract SvmBridgeHub is ReentrancyGuard {
     }
 
     struct Withdrawal {
-        uint8 asset;
+        uint32 asset;
         address sender;
         address to;
         uint64 createdAt;
@@ -51,14 +52,14 @@ contract SvmBridgeHub is ReentrancyGuard {
     struct ReturnFact {
         address minter;
         uint256 number;
-        uint8 asset;
+        uint32 asset;
         address sender;
         address to;
         uint256 amount;
     }
 
     struct ReturnState {
-        uint8 asset;
+        uint32 asset;
         address to;
         bool paid;
         uint64 finalizedAt;
@@ -105,13 +106,12 @@ contract SvmBridgeHub is ReentrancyGuard {
     SvmBridgeCustody public immutable custody;
     SvmBridgeSets public immutable sets;
     SvmBridgeRpcs public immutable rpcs;
+    SvmBridgeTokens public immutable tokens;
     address public immutable gov;
     uint64 public immutable remoteChainId;
     uint256 public immutable raiseDelay;
     uint256 public immutable unpauseDelay;
     uint256 public immutable setInterval;
-    address internal immutable remoteToken0;
-    address internal immutable remoteToken1;
 
     // ------------------------------------------------------------------ state
 
@@ -123,7 +123,6 @@ contract SvmBridgeHub is ReentrancyGuard {
     uint256 public relayerMinBalance;
     uint256 public relayReward;
     uint256 public rewardPool;
-    mapping(uint8 asset => uint256) public minAmount;
 
     mapping(uint256 id => Withdrawal) internal _withdrawals;
     mapping(address minter => mapping(uint256 number => ReturnState)) internal _returns;
@@ -140,14 +139,14 @@ contract SvmBridgeHub is ReentrancyGuard {
     // ----------------------------------------------------------------- events
 
     event WithdrawalRequested(
-        uint256 indexed id, uint8 indexed asset, address indexed sender, address to, uint256 amount, uint256 fee
+        uint256 indexed id, uint32 indexed asset, address indexed sender, address to, uint256 amount, uint256 fee
     );
     event RelayFeeRaised(uint256 indexed id, uint256 fee);
     event Signed(bytes32 indexed digest, address indexed signer, uint256 weight);
     event WithdrawalReady(uint256 indexed id);
     event WithdrawalDelivered(uint256 indexed id, address indexed relayer, uint256 fee);
-    event ReturnFinalized(address indexed minter, uint256 indexed number, uint8 asset, address to, uint256 amount);
-    event PaidOut(address indexed minter, uint256 indexed number, uint8 asset, address indexed to, uint256 amount);
+    event ReturnFinalized(address indexed minter, uint256 indexed number, uint32 asset, address to, uint256 amount);
+    event PaidOut(address indexed minter, uint256 indexed number, uint32 asset, address indexed to, uint256 amount);
     event ActionCreated(uint256 indexed nonce, uint8 indexed kind, address target, uint256 value);
     event ActionPassed(uint256 indexed nonce);
     event ActionApplied(uint256 indexed nonce);
@@ -170,7 +169,6 @@ contract SvmBridgeHub is ReentrancyGuard {
     error IsRetired();
     error OnlyGov();
     error BadAmount();
-    error BadRecipient();
     error BadAction();
     error Unknown();
     error AlreadyDone();
@@ -198,10 +196,7 @@ contract SvmBridgeHub is ReentrancyGuard {
         remoteChainId = c.remoteChainId;
         minter = c.minter;
         knownMinter[c.minter] = true;
-        remoteToken0 = c.remoteTokens[0];
-        remoteToken1 = c.remoteTokens[1];
-        minAmount[BridgeTypes.STEEM] = c.minAmounts[0];
-        minAmount[BridgeTypes.SBD] = c.minAmounts[1];
+        tokens = c.tokens;
         raiseDelay = c.raiseDelay;
         unpauseDelay = c.unpauseDelay;
         setInterval = c.setInterval;
@@ -211,10 +206,11 @@ contract SvmBridgeHub is ReentrancyGuard {
 
     // ------------------------------------------------------------------ users
 
-    /// @notice Sends STEEM (asset 0) or SBD (asset 1) to `to` on BNB Chain. For STEEM, msg.value is the
-    /// amount plus the relay fee. For SBD it is the fee, and the caller first approves the custody contract.
+    /// @notice Sends a listed token to `to` on BNB Chain (asset 0 = STEEM, 1 = SBD, 2 = SHERPA). For STEEM,
+    /// msg.value is the amount plus the relay fee. For the others it is the fee, and the caller first
+    /// approves the custody contract, except for wrapped tokens, which are burned.
     /// There is no refund: a signed withdrawal stays valid until it's delivered.
-    function bridgeOut(uint8 asset, address to, uint256 amount, uint256 relayFee)
+    function bridgeOut(uint32 asset, address to, uint256 amount, uint256 relayFee)
         external
         payable
         live
@@ -222,10 +218,7 @@ contract SvmBridgeHub is ReentrancyGuard {
         nonReentrant
         returns (uint256 id)
     {
-        if (asset >= BridgeTypes.ASSETS || amount < minAmount[asset] || amount > custody.dailyLimitOf(asset)) {
-            revert BadAmount();
-        }
-        if (to == address(0) || to == minter || to == remoteToken0 || to == remoteToken1) revert BadRecipient();
+        tokens.checkOut(asset, to, amount, minter);
         id = custody.lock{value: msg.value}(asset, msg.sender, amount, relayFee);
         _withdrawals[id] =
             Withdrawal(asset, msg.sender, to, uint64(block.timestamp), false, address(0), amount, relayFee);
@@ -328,7 +321,7 @@ contract SvmBridgeHub is ReentrancyGuard {
         if (nonce <= _lastApplied[group]) revert AlreadyDone();
         _lastApplied[group] = nonce;
         a.applied = true;
-        uint8 asset = uint8(uint160(a.target));
+        uint32 asset = uint32(uint160(a.target));
 
         if (kind == BridgeTypes.UNPAUSE) {
             if (!paused) revert NotPaused();
@@ -347,7 +340,9 @@ contract SvmBridgeHub is ReentrancyGuard {
             if (paused && a.value > custody.dailyLimitOf(asset)) revert IsPaused();
             custody.setDailyLimit(asset, a.value);
         } else if (kind == BridgeTypes.SET_MIN_AMOUNT) {
-            minAmount[asset] = a.value;
+            tokens.setMinAmount(asset, a.value);
+        } else if (kind == BridgeTypes.SET_TOKEN_OPEN) {
+            tokens.setOpen(asset, a.value == 1);
         } else if (kind == BridgeTypes.REMOVE_RPC) {
             rpcs.setActive(bytes32(a.value), false);
         } else {
@@ -355,7 +350,7 @@ contract SvmBridgeHub is ReentrancyGuard {
             if (kind == BridgeTypes.ADD_RPC) rpcs.setActive(bytes32(a.value), true);
             else if (kind == BridgeTypes.SET_RELAYER_MIN_BALANCE) relayerMinBalance = a.value;
             else if (kind == BridgeTypes.SET_RELAY_REWARD) relayReward = a.value;
-            else revert BadAction(); // relayer and migrate actions only take effect on BNB
+            else revert BadAction(); // the rest take effect here once confirmed on BNB
         }
         emit ActionApplied(nonce);
     }
@@ -374,7 +369,7 @@ contract SvmBridgeHub is ReentrancyGuard {
         if (!_isMember(msg.sender)) revert NotValidator();
         for (uint256 i; i < facts.length; ++i) {
             ReturnFact calldata f = facts[i];
-            if (!knownMinter[f.minter] || f.asset >= BridgeTypes.ASSETS || f.number == 0 || f.amount == 0) {
+            if (!knownMinter[f.minter] || !tokens.isListed(f.asset) || f.number == 0 || f.amount == 0) {
                 revert Unknown();
             }
             ReturnState storage r = _returns[f.minter][f.number];
@@ -402,8 +397,8 @@ contract SvmBridgeHub is ReentrancyGuard {
         }
     }
 
-    /// @notice Confirms actions carried to BNB: pays the carrier's reward and updates the relayer list or,
-    /// for a finished migration, the minter address.
+    /// @notice Confirms actions carried to BNB: pays the carrier's reward and updates the relayer list, lists
+    /// a new token or, for a finished migration, changes the minter address.
     function confirmActions(CarriedFact[] calldata facts) external live {
         if (!_isMember(msg.sender)) revert NotValidator();
         for (uint256 i; i < facts.length; ++i) {
@@ -419,6 +414,10 @@ contract SvmBridgeHub is ReentrancyGuard {
             } else if (a.kind == BridgeTypes.MIGRATE) {
                 minter = a.target;
                 knownMinter[a.target] = true;
+            } else if (a.kind == BridgeTypes.ADD_TOKEN) {
+                uint32 asset = uint32(uint160(a.target));
+                (address token, bool home, uint256 cap, uint256 dailyLimit) = tokens.list(asset);
+                custody.addAsset(asset, token, home, cap, dailyLimit);
             }
         }
     }
@@ -631,7 +630,12 @@ contract SvmBridgeHub is ReentrancyGuard {
             if (target != address(0) || value != 0) revert BadAction();
             if (kind == BridgeTypes.UNPAUSE && !paused) revert NotPaused();
         } else if (kind >= BridgeTypes.SET_CAP && kind <= BridgeTypes.SET_MIN_AMOUNT) {
-            if (uint160(target) >= BridgeTypes.ASSETS) revert BadAction();
+            if (!tokens.isListed(uint160(target))) revert BadAction();
+        } else if (kind == BridgeTypes.ADD_TOKEN) {
+            if (!tokens.canList(uint160(target), bytes32(value))) revert BadAction();
+        } else if (kind == BridgeTypes.SET_TOKEN_OPEN) {
+            if (!tokens.isListed(uint160(target)) || value > 1) revert BadAction();
+            if (tokens.isOpen(uint32(uint160(target))) == (value == 1)) revert NoChange();
         } else if (kind == BridgeTypes.MIGRATE) {
             if (target == address(0) || target == minter || value != 0) revert BadAction();
         } else if (kind == BridgeTypes.SET_RELAYER_MIN_BALANCE || kind == BridgeTypes.SET_RELAY_REWARD) {

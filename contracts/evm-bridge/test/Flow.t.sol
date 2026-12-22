@@ -36,8 +36,10 @@ contract FlowTest is BaseTest {
         BridgeMinter.Snapshot memory s = minter.snapshot(2, 0, 50, nonces);
         assertEq(s.setNonce, 1);
         assertEq(s.setHash, minter.setHash());
-        assertEq(s.supplySteem, 3 * ONE);
-        assertEq(s.supplySbd, 2 * ONE);
+        assertEq(s.assets.length, 3);
+        assertEq(s.assets[0].amount, 3 * ONE);
+        assertEq(s.assets[1].amount, 2 * ONE);
+        assertEq(s.assets[1].token, address(wSBD));
         assertEq(s.returned.length, 1);
         assertEq(s.returned[0].amount, 4 * ONE);
         assertEq(s.deliveries.length, 2);
@@ -180,18 +182,23 @@ contract FlowTest is BaseTest {
         uint256 id = outSteem(alice, bob, 10 * ONE, 0);
         T.ValidatorSet memory set = activeSet();
         T.Sig[] memory s = bundle(set, hub.withdrawalDigest(id), who(0, 1, 2));
-        address[] memory r = new address[](1);
-        r[0] = relayer;
         uint256[3] memory delays = [uint256(1), 1, 1];
         vm.chainId(REMOTE);
-        BridgeMinter otherContract = new BridgeMinter(
-            set, address(hub), address(custody), address(0), [address(0), address(0)], minterAssets(), delays, r
-        );
+        BridgeMinter otherContract =
+            new BridgeMinter(set, address(hub), address(custody), LOCAL, address(0), firstTokens(), delays);
+        uint256 n = hub.actionCount() + 1;
+        bytes32 join = T.digest(otherContract.domainSeparator(), T.hashAction(n, T.ADD_RELAYER, relayer, 0));
+        otherContractRelayer(otherContract, n, set, bundle(set, join, who(0, 1, 2)));
         vm.expectRevert(T.BadSignature.selector);
         vm.prank(relayer);
         otherContract.deliver(id, T.STEEM, bob, 10 * ONE, set, s);
         assertTrue(otherContract.domainSeparator() != minter.domainSeparator());
         assertTrue(T.minterDomain(97, address(minter)) != minter.domainSeparator());
+    }
+
+    function otherContractRelayer(BridgeMinter m, uint256 n, T.ValidatorSet memory set, T.Sig[] memory s) internal {
+        vm.prank(relayer);
+        m.addRelayer(n, relayer, set, s);
     }
 
     function test_highSRefused() public {
@@ -337,6 +344,17 @@ contract FlowTest is BaseTest {
         custody.setDailyLimit(0, 1);
         vm.expectRevert(SvmBridgeCustody.OnlyController.selector);
         custody.cancelRaises();
+        vm.expectRevert(SvmBridgeCustody.OnlyController.selector);
+        custody.addAsset(7, address(sbd), true, 1, 1);
+        vm.expectRevert(SvmBridgeTokens.OnlyHub.selector);
+        tokens.list(0);
+        vm.expectRevert(SvmBridgeTokens.OnlyHub.selector);
+        tokens.setOpen(0, false);
+        vm.expectRevert(SvmBridgeTokens.OnlyHub.selector);
+        tokens.setMinAmount(0, 1);
+        T.Token memory t = firstTokens()[1];
+        vm.expectRevert(SvmBridgeTokens.NotValidator.selector);
+        tokens.describe(t);
         vm.expectRevert(SvmBridgeCustody.OnlyGov.selector);
         custody.setController(bob);
         (bool ok,) = address(custody).call{value: 1}("");
@@ -344,7 +362,7 @@ contract FlowTest is BaseTest {
         vm.stopPrank();
     }
 
-    /// On BNB the public can only return tokens.
+    /// On BNB the public can only send tokens to SteemVM.
     function test_strangersOnMinter() public {
         T.ValidatorSet memory set = activeSet();
         uint256 id = outSteem(alice, bob, 10 * ONE, 0);
@@ -357,6 +375,18 @@ contract FlowTest is BaseTest {
         minter.updateValidatorSet(set, set, s);
         vm.expectRevert(no);
         minter.queueSetting(9, T.SET_CAP, address(0), 1, set, s);
+        vm.expectRevert(no);
+        minter.addToken(9, 3, firstTokens()[0], set, s);
+        vm.expectRevert(BridgeMinter.OnlyPrevious.selector);
+        minter.adopt();
+        vm.expectRevert(BridgeVault.OnlyController.selector);
+        vault.lock(address(sbd), alice, 1);
+        vm.expectRevert(BridgeVault.OnlyController.selector);
+        vault.release(address(sbd), bob, 1);
+        vm.expectRevert(BridgeVault.OnlyController.selector);
+        vault.setController(bob);
+        vm.expectRevert(BridgeVault.OnlyController.selector);
+        vault.createWrapped(9, "x", "x", 18);
         vm.expectRevert(no);
         minter.applySetting(9);
         vm.expectRevert(no);
@@ -383,9 +413,10 @@ contract FlowTest is BaseTest {
     }
 
     function test_badRecipientsRefused() public {
-        address[4] memory bad = [address(0), address(minter), address(wSTEEM), address(wSBD)];
-        for (uint256 i; i < 4; ++i) {
-            vm.expectRevert(SvmBridgeHub.BadRecipient.selector);
+        address[6] memory bad =
+            [address(0), address(minter), address(wSTEEM), address(wSBD), address(wSHERPA), address(vault)];
+        for (uint256 i; i < 6; ++i) {
+            vm.expectRevert(SvmBridgeTokens.BadRecipient.selector);
             vm.prank(alice);
             hub.bridgeOut{value: 10 * ONE}(T.STEEM, bad[i], 10 * ONE, 0);
         }
@@ -400,14 +431,14 @@ contract FlowTest is BaseTest {
 
     function test_amountRules() public {
         vm.startPrank(alice);
-        vm.expectRevert(SvmBridgeHub.BadAmount.selector);
+        vm.expectRevert(SvmBridgeTokens.BadAmount.selector);
         hub.bridgeOut{value: ONE - 1}(T.STEEM, bob, ONE - 1, 0); // dust
-        vm.expectRevert(SvmBridgeHub.BadAmount.selector);
+        vm.expectRevert(SvmBridgeTokens.BadAmount.selector);
         hub.bridgeOut{value: 5_001 * ONE}(T.STEEM, bob, 5_001 * ONE, 0); // could never be delivered
         vm.expectRevert(SvmBridgeCustody.BadAmount.selector);
         hub.bridgeOut{value: 10 * ONE}(T.STEEM, bob, 10 * ONE, 1); // fee not sent
-        vm.expectRevert(SvmBridgeHub.BadAmount.selector);
-        hub.bridgeOut{value: 10 * ONE}(2, bob, 10 * ONE, 0); // no such asset
+        vm.expectRevert(SvmBridgeTokens.BadToken.selector);
+        hub.bridgeOut{value: 10 * ONE}(3, bob, 10 * ONE, 0); // no such asset
         vm.stopPrank();
     }
 

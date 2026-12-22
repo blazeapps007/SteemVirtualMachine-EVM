@@ -11,8 +11,12 @@ var (
 	SetsABI []byte
 	//go:embed abi/Rpcs.json
 	RpcsABI []byte
+	//go:embed abi/Tokens.json
+	TokensABI []byte
 	//go:embed abi/Custody.json
 	CustodyABI []byte
+	//go:embed abi/Vault.json
+	VaultABI []byte
 	//go:embed abi/Minter.json
 	MinterABI []byte
 	//go:embed abi/Token.json

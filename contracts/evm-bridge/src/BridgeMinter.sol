@@ -3,29 +3,39 @@ pragma solidity ^0.8.28;
 
 import {BridgeTypes} from "./lib/BridgeTypes.sol";
 import {RollingNet} from "./lib/RollingNet.sol";
+import {IERC20Metadata} from "@openzeppelin/contracts/token/ERC20/extensions/IERC20Metadata.sol";
+import {ReentrancyGuard} from "@openzeppelin/contracts/utils/ReentrancyGuard.sol";
 import {WrappedToken} from "./WrappedToken.sol";
+import {BridgeVault} from "./BridgeVault.sol";
 
-interface IBridgeMinterHistory {
-    function delivered(uint256 id) external view returns (bool);
-}
-
-/// @title The BNB side of the bridge. Mints wSTEEM and wSBD against validator signatures and burns them on
-/// the way back. It holds no funds, has no owner and can't be upgraded.
+/// @title The BNB side of the bridge. Mints wrapped tokens (wSTEEM, wSBD, wSHERPA, …) against validator
+/// signatures and burns them on the way back. Tokens whose home is BNB Chain are locked in its vault and
+/// released instead. It holds no funds itself, has no owner and can't be upgraded.
 ///
-/// The public can only call `returnTokens`. Every other write needs a caller on the relayer list AND the
+/// The public can only call `returnTokens` and `depositTokens`. Every other write needs a caller on the relayer list AND the
 /// validators' signatures (`applySetting` finishes something they already signed).
-contract BridgeMinter {
+contract BridgeMinter is ReentrancyGuard {
     using RollingNet for RollingNet.Window;
 
-    struct AssetInfo {
-        uint256 cap; // most that can exist
-        uint256 dailyLimit; // most minted, net of returns, per rolling 24 h; also the most per transfer
+    struct Asset {
+        address token; // the contract on this chain; zero = not listed
+        bool home; // this chain is its home: locked and released, not minted
+        bool open; // closed: no more deposits of a token from here. Everything else goes on
+        address svmToken; // for tokens from SteemVM, the address there
+        uint256 cap; // most that can exist here, or be locked
+        uint256 dailyLimit; // most paid out, net of what comes in, per rolling 24 h; also the most per transfer
         uint256 minAmount;
+    }
+
+    struct AssetState {
+        uint32 asset;
+        address token;
+        uint256 amount; // supply of a wrapped token, or what's locked of a token from here
     }
 
     struct Delivery {
         uint256 id;
-        uint8 asset;
+        uint32 asset;
         address to;
         address relayer;
         uint64 blockNumber;
@@ -33,7 +43,7 @@ contract BridgeMinter {
     }
 
     struct Return {
-        uint8 asset;
+        uint32 asset;
         address sender;
         address to;
         uint64 blockNumber;
@@ -70,8 +80,7 @@ contract BridgeMinter {
         bool paused;
         address migratedTo;
         address previous;
-        uint256 supplySteem;
-        uint256 supplySbd;
+        AssetState[] assets;
         Return[] returned;
         Delivery[] deliveries;
         ActionView[] actions;
@@ -79,11 +88,11 @@ contract BridgeMinter {
 
     uint256 internal constant MAX_NONCE_JUMP = 256;
 
-    WrappedToken public immutable wSTEEM;
-    WrappedToken public immutable wSBD;
+    BridgeVault public immutable vault;
     address public immutable previous; // the minter this one replaced, or zero
     address public immutable svmHub;
     address public immutable svmCustody;
+    uint64 public immutable svmChainId;
     uint256 public immutable raiseDelay;
     uint256 public immutable unpauseDelay;
     uint256 public immutable migrateDelay;
@@ -98,11 +107,14 @@ contract BridgeMinter {
     bool public paused;
     uint64 public pausedAt;
     address public migratedTo;
-    uint256 public relayerCount;
-    mapping(address => bool) public isRelayer;
+    address[] internal _relayers;
+    mapping(address => uint256 indexPlusOne) internal _relayerIndex;
 
-    mapping(uint8 asset => AssetInfo) public assets;
-    mapping(uint8 asset => RollingNet.Window) internal _net; // minted minus returned
+    uint32[] internal _assetIds;
+    mapping(uint32 asset => Asset) public assets;
+    mapping(address token => bool) internal _known; // every listed token's address on this chain
+    mapping(address token => bool) internal _knownSvm; // and on SteemVM, for tokens from there
+    mapping(uint32 asset => RollingNet.Window) internal _net; // minted minus returned
     mapping(uint256 id => uint256 indexPlusOne) internal _deliveryIndex;
     Delivery[] internal _deliveries;
     Return[] internal _returns; // return number n is element n - 1
@@ -111,11 +123,12 @@ contract BridgeMinter {
     mapping(bytes32 group => uint256) public lastNonce;
     uint256 public highestNonce;
 
-    event Delivered(uint256 indexed id, uint8 indexed asset, address indexed to, uint256 amount, address relayer);
-    event Returned(uint256 indexed number, uint8 indexed asset, address indexed sender, address to, uint256 amount);
+    event Delivered(uint256 indexed id, uint32 indexed asset, address indexed to, uint256 amount, address relayer);
+    event Returned(uint256 indexed number, uint32 indexed asset, address indexed sender, address to, uint256 amount);
     event ValidatorSetUpdated(uint64 indexed nonce, bytes32 setHash, address relayer);
     event ActionCarried(uint256 indexed nonce, uint8 indexed kind, address target, uint256 value, address relayer);
     event SettingApplied(uint256 indexed nonce, uint8 indexed kind, address target, uint256 value);
+    event TokenAdded(uint32 indexed asset, address indexed token, bool home, string symbol);
     event RelayerAdded(address indexed relayer);
     event RelayerRemoved(address indexed relayer);
     event Paused(uint256 indexed nonce);
@@ -132,6 +145,8 @@ contract BridgeMinter {
     error StaleNonce();
     error BadKind();
     error BadAsset();
+    error Closed();
+    error OnlyPrevious();
     error BadAmount();
     error BadRecipient();
     error BadTarget();
@@ -141,84 +156,115 @@ contract BridgeMinter {
     error Migrated();
 
     modifier onlyRelayer() {
-        if (!isRelayer[msg.sender]) revert OnlyRelayer();
+        if (!isRelayer(msg.sender)) revert OnlyRelayer();
         _;
     }
 
-    /// @param tokens Zero addresses for a first deployment, which creates both tokens; the existing tokens
-    /// when replacing `previous_`.
+    /// @param first The tokens listed from the start, with the IDs 0, 1, …. Empty when replacing `previous_`:
+    /// this contract then takes over the tokens, vault, validator set and relayers when the migration ends.
     constructor(
         BridgeTypes.ValidatorSet memory set,
         address svmHub_,
         address svmCustody_,
+        uint64 svmChainId_,
         address previous_,
-        address[2] memory tokens,
-        AssetInfo[2] memory assets_,
-        uint256[3] memory delays, // raise, unpause, migrate
-        address[] memory relayers
+        BridgeTypes.Token[] memory first,
+        uint256[3] memory delays // raise, unpause, migrate
     ) {
+        // The vault comes first, so its address follows from this contract's.
+        vault = previous_ == address(0) ? new BridgeVault() : BridgeMinter(previous_).vault();
+        svmHub = svmHub_;
+        svmCustody = svmCustody_;
+        svmChainId = svmChainId_;
+        previous = previous_;
+        (raiseDelay, unpauseDelay, migrateDelay) = (delays[0], delays[1], delays[2]);
+        domainSeparator = BridgeTypes.minterDomain(block.chainid, address(this));
+        if (previous_ != address(0)) {
+            if (first.length != 0 || set.signers.length != 0) revert BadTarget();
+            return;
+        }
         _checkSet(set);
         setNonce = set.nonce;
         setBlock = uint64(block.number);
         setHash = BridgeTypes.setHash(set);
-        svmHub = svmHub_;
-        svmCustody = svmCustody_;
-        previous = previous_;
-        wSTEEM = tokens[0] == address(0) ? new WrappedToken("Wrapped STEEM", "wSTEEM") : WrappedToken(tokens[0]);
-        wSBD = tokens[1] == address(0) ? new WrappedToken("Wrapped SBD", "wSBD") : WrappedToken(tokens[1]);
-        assets[BridgeTypes.STEEM] = assets_[0];
-        assets[BridgeTypes.SBD] = assets_[1];
-        (raiseDelay, unpauseDelay, migrateDelay) = (delays[0], delays[1], delays[2]);
-        domainSeparator = BridgeTypes.minterDomain(block.chainid, address(this));
-        for (uint256 i; i < relayers.length; ++i) {
-            _addRelayer(relayers[i]);
+        for (uint32 i; i < first.length; ++i) {
+            _addToken(i, first[i]);
         }
         emit ValidatorSetUpdated(set.nonce, setHash, address(0));
     }
 
+    /// @notice The last step of a migration, called by the contract this one replaces. Takes over its list of
+    /// tokens with their limits, the current validator set and the relayers. Transfers already delivered stay
+    /// known through `previous`.
+    function adopt() external {
+        if (msg.sender != previous) revert OnlyPrevious();
+        BridgeMinter p = BridgeMinter(previous);
+        (setNonce, setBlock, setCarrier, setHash) = (p.setNonce(), uint64(block.number), p.setCarrier(), p.setHash());
+        highestNonce = p.highestNonce();
+        address[] memory r = p.relayers();
+        for (uint256 i; i < r.length; ++i) {
+            _addRelayer(r[i]);
+        }
+        uint32[] memory ids = p.assetIds();
+        for (uint256 i; i < ids.length; ++i) {
+            _store(ids[i], p.assetInfo(ids[i]));
+        }
+        emit ValidatorSetUpdated(setNonce, setHash, setCarrier);
+    }
+
     // ------------------------------------------------------------------ users
 
-    /// @notice Burns the caller's own wSTEEM or wSBD. The validators then release the same amount to
+    /// @notice Burns the caller's own wrapped tokens. The validators then release the same amount to
     /// `svmRecipient` on SteemVM; there is nothing to claim.
-    function returnTokens(uint8 asset, uint256 amount, address svmRecipient) external returns (uint256 number) {
-        if (paused) revert IsPaused();
-        AssetInfo storage a = assets[asset];
-        WrappedToken token = tokenOf(asset);
-        if (amount == 0 || amount < a.minAmount || amount > a.dailyLimit) revert BadAmount();
-        if (
-            svmRecipient == address(0) || svmRecipient == svmHub || svmRecipient == svmCustody
-                || svmRecipient == address(this) || svmRecipient == address(token)
-        ) revert BadRecipient();
-        _returns.push(Return(asset, msg.sender, svmRecipient, uint64(block.number), amount));
-        number = _returns.length;
-        _net[asset].add(-int256(amount));
-        token.burn(msg.sender, amount);
-        emit Returned(number, asset, msg.sender, svmRecipient, amount);
+    function returnTokens(uint32 asset, uint256 amount, address svmRecipient)
+        external
+        nonReentrant
+        returns (uint256 number)
+    {
+        Asset storage a = _asset(asset);
+        if (a.home) revert BadAsset();
+        number = _toSvm(asset, a, amount, svmRecipient);
+        WrappedToken(a.token).burn(msg.sender, amount);
+    }
+
+    /// @notice Locks a token whose home is this chain, such as USDT once it's listed. The caller first approves
+    /// the vault. The validators then mint the wrapped token to `svmRecipient` on SteemVM.
+    function depositTokens(uint32 asset, uint256 amount, address svmRecipient)
+        external
+        nonReentrant
+        returns (uint256 number)
+    {
+        Asset storage a = _asset(asset);
+        if (!a.home) revert BadAsset();
+        if (!a.open) revert Closed();
+        if (vault.locked(a.token) + amount > a.cap) revert CapExceeded();
+        number = _toSvm(asset, a, amount, svmRecipient);
+        vault.lock(a.token, msg.sender, amount);
     }
 
     // --------------------------------------------------------------- relayers
 
-    /// @notice Mints a signed withdrawal. The delivered check comes first, so a second relayer wastes
+    /// @notice Mints a signed withdrawal, or releases it if the token's home is this chain. The delivered check comes first, so a second relayer wastes
     /// little gas.
     function deliver(
         uint256 id,
-        uint8 asset,
+        uint32 asset,
         address to,
         uint256 amount,
         BridgeTypes.ValidatorSet calldata set,
         BridgeTypes.Sig[] calldata sigs
-    ) external onlyRelayer {
+    ) external onlyRelayer nonReentrant {
         if (delivered(id)) revert AlreadyDelivered();
         if (paused) revert IsPaused();
         _verify(BridgeTypes.hashDeliver(id, asset, to, amount), set, sigs, BridgeTypes.THRESHOLD);
-        WrappedToken token = tokenOf(asset);
-        AssetInfo storage a = assets[asset];
-        if (token.totalSupply() + amount > a.cap) revert CapExceeded();
+        Asset storage a = _asset(asset);
+        if (!a.home && WrappedToken(a.token).totalSupply() + amount > a.cap) revert CapExceeded();
         _net[asset].add(int256(amount));
         if (_net[asset].sum() > int256(a.dailyLimit)) revert DailyLimitExceeded();
         _deliveries.push(Delivery(id, asset, to, msg.sender, uint64(block.number), amount));
         _deliveryIndex[id] = _deliveries.length;
-        token.mint(to, amount);
+        if (a.home) vault.release(a.token, to, amount);
+        else WrappedToken(a.token).mint(to, amount);
         emit Delivered(id, asset, to, amount, msg.sender);
     }
 
@@ -239,8 +285,29 @@ contract BridgeMinter {
         emit ValidatorSetUpdated(next.nonce, setHash, msg.sender);
     }
 
-    /// @notice Changes a cap, daily limit or minimum. Lowering, and any minimum, applies at once; raising
-    /// a cap or limit waits `raiseDelay`.
+    /// @notice Lists a token under a new ID, with its limits. Creates the wrapped token if its home is SteemVM.
+    function addToken(
+        uint256 nonce,
+        uint32 asset,
+        BridgeTypes.Token calldata token,
+        BridgeTypes.ValidatorSet calldata set,
+        BridgeTypes.Sig[] calldata sigs
+    ) external onlyRelayer nonReentrant {
+        if (paused) revert IsPaused();
+        _action(
+            nonce,
+            BridgeTypes.ADD_TOKEN,
+            BridgeTypes.assetTarget(asset),
+            uint256(BridgeTypes.tokenHash(token)),
+            set,
+            sigs,
+            BridgeTypes.THRESHOLD
+        );
+        _addToken(asset, token);
+    }
+
+    /// @notice Changes a cap, daily limit or minimum, or closes and reopens a token. Raising a cap or limit
+    /// waits `raiseDelay`; everything else applies at once.
     function queueSetting(
         uint256 nonce,
         uint8 kind,
@@ -249,12 +316,12 @@ contract BridgeMinter {
         BridgeTypes.ValidatorSet calldata set,
         BridgeTypes.Sig[] calldata sigs
     ) external onlyRelayer {
-        if (kind != BridgeTypes.SET_CAP && kind != BridgeTypes.SET_DAILY_LIMIT && kind != BridgeTypes.SET_MIN_AMOUNT) {
+        if (kind != BridgeTypes.SET_TOKEN_OPEN && (kind < BridgeTypes.SET_CAP || kind > BridgeTypes.SET_MIN_AMOUNT)) {
             revert BadKind();
         }
-        if (uint160(target) >= BridgeTypes.ASSETS) revert BadAsset();
+        if (uint160(target) > type(uint32).max) revert BadAsset();
+        Asset storage a = _asset(uint32(uint160(target)));
         _action(nonce, kind, target, value, set, sigs, BridgeTypes.THRESHOLD);
-        AssetInfo storage a = assets[uint8(uint160(target))];
         bool raise = (kind == BridgeTypes.SET_CAP && value > a.cap)
             || (kind == BridgeTypes.SET_DAILY_LIMIT && value > a.dailyLimit);
         if (raise) {
@@ -289,8 +356,12 @@ contract BridgeMinter {
         delete queued[nonce];
         if (q.kind == BridgeTypes.MIGRATE) {
             migratedTo = q.target;
-            wSTEEM.setMinter(q.target);
-            wSBD.setMinter(q.target);
+            for (uint256 i; i < _assetIds.length; ++i) {
+                Asset storage a = assets[_assetIds[i]];
+                if (!a.home) WrappedToken(a.token).setMinter(q.target);
+            }
+            vault.setController(q.target);
+            BridgeMinter(q.target).adopt(); // refuses unless it was made to replace this contract
         } else if (paused || pausedAt >= q.queuedAt) {
             revert IsPaused();
         } else {
@@ -307,7 +378,7 @@ contract BridgeMinter {
         BridgeTypes.ValidatorSet calldata set,
         BridgeTypes.Sig[] calldata sigs
     ) external {
-        if (!isRelayer[msg.sender] && msg.sender != relayer) revert OnlyRelayer();
+        if (!isRelayer(msg.sender) && msg.sender != relayer) revert OnlyRelayer();
         _action(nonce, BridgeTypes.ADD_RELAYER, relayer, 0, set, sigs, BridgeTypes.THRESHOLD);
         _addRelayer(relayer);
     }
@@ -319,9 +390,13 @@ contract BridgeMinter {
         BridgeTypes.Sig[] calldata sigs
     ) external onlyRelayer {
         _action(nonce, BridgeTypes.REMOVE_RELAYER, relayer, 0, set, sigs, BridgeTypes.THRESHOLD);
-        if (isRelayer[relayer]) {
-            isRelayer[relayer] = false;
-            --relayerCount;
+        uint256 at = _relayerIndex[relayer];
+        if (at != 0) {
+            address last = _relayers[_relayers.length - 1];
+            _relayers[at - 1] = last;
+            _relayerIndex[last] = at;
+            _relayers.pop();
+            delete _relayerIndex[relayer];
             emit RelayerRemoved(relayer);
         }
     }
@@ -360,15 +435,33 @@ contract BridgeMinter {
 
     // ------------------------------------------------------------------ reads
 
-    function tokenOf(uint8 asset) public view returns (WrappedToken) {
-        if (asset == BridgeTypes.STEEM) return wSTEEM;
-        if (asset == BridgeTypes.SBD) return wSBD;
-        revert BadAsset();
+    function tokenOf(uint32 asset) external view returns (address) {
+        return _asset(asset).token;
+    }
+
+    function assetIds() external view returns (uint32[] memory) {
+        return _assetIds;
+    }
+
+    function assetInfo(uint32 asset) external view returns (Asset memory) {
+        return assets[asset];
+    }
+
+    function isRelayer(address a) public view returns (bool) {
+        return _relayerIndex[a] != 0;
+    }
+
+    function relayers() external view returns (address[] memory) {
+        return _relayers;
+    }
+
+    function relayerCount() external view returns (uint256) {
+        return _relayers.length;
     }
 
     /// @notice True if this minter, or one it replaced, already delivered the withdrawal.
     function delivered(uint256 id) public view returns (bool) {
-        return _deliveryIndex[id] != 0 || (previous != address(0) && IBridgeMinterHistory(previous).delivered(id));
+        return _deliveryIndex[id] != 0 || (previous != address(0) && BridgeMinter(previous).delivered(id));
     }
 
     function deliveryCount() external view returns (uint256) {
@@ -410,8 +503,13 @@ contract BridgeMinter {
         s.paused = paused;
         s.migratedTo = migratedTo;
         s.previous = previous;
-        s.supplySteem = wSTEEM.totalSupply();
-        s.supplySbd = wSBD.totalSupply();
+        s.assets = new AssetState[](_assetIds.length);
+        for (uint256 i; i < s.assets.length; ++i) {
+            uint32 id = _assetIds[i];
+            address token = assets[id].token;
+            s.assets[i] =
+                AssetState(id, token, assets[id].home ? vault.locked(token) : WrappedToken(token).totalSupply());
+        }
         s.returned = returnsFrom(firstReturn, max);
         s.deliveries = deliveriesFrom(firstDelivery, max);
         s.actions = new ActionView[](nonces.length);
@@ -421,7 +519,7 @@ contract BridgeMinter {
         }
     }
 
-    function netMinted(uint8 asset) external view returns (int256) {
+    function netMinted(uint32 asset) external view returns (int256) {
         return _net[asset].sum();
     }
 
@@ -432,20 +530,67 @@ contract BridgeMinter {
         return length - start < max ? length - start : max;
     }
 
+    function _asset(uint32 asset) private view returns (Asset storage a) {
+        a = assets[asset];
+        if (a.token == address(0)) revert BadAsset();
+    }
+
+    /// @dev Records a transfer to SteemVM. The caller then burns or locks the tokens.
+    function _toSvm(uint32 asset, Asset storage a, uint256 amount, address svmRecipient)
+        private
+        returns (uint256 number)
+    {
+        if (paused) revert IsPaused();
+        if (amount == 0 || amount < a.minAmount || amount > a.dailyLimit) revert BadAmount();
+        if (
+            svmRecipient == address(0) || svmRecipient == svmHub || svmRecipient == svmCustody
+                || svmRecipient == address(this) || svmRecipient == a.token || svmRecipient == a.svmToken
+        ) revert BadRecipient();
+        _returns.push(Return(asset, msg.sender, svmRecipient, uint64(block.number), amount));
+        number = _returns.length;
+        _net[asset].add(-int256(amount));
+        emit Returned(number, asset, msg.sender, svmRecipient, amount);
+    }
+
+    function _addToken(uint32 asset, BridgeTypes.Token memory t) private {
+        if (assets[asset].token != address(0)) revert BadAsset();
+        bool home = t.chainId == block.chainid;
+        address token = t.token;
+        if (home) {
+            if (token.code.length == 0 || IERC20Metadata(token).decimals() != t.decimals) revert BadAsset();
+        } else {
+            if (t.chainId != svmChainId) revert BadAsset();
+            token = vault.createWrapped(asset, t.name, t.symbol, t.decimals);
+        }
+        _store(
+            asset, Asset(token, home, true, home ? address(0) : t.token, t.cap, t.dailyLimit, t.minAmount)
+        );
+        emit TokenAdded(asset, token, home, t.symbol);
+    }
+
+    function _store(uint32 asset, Asset memory a) private {
+        if (_known[a.token] || (!a.home && _knownSvm[a.svmToken])) revert BadAsset();
+        _known[a.token] = true;
+        if (!a.home) _knownSvm[a.svmToken] = true;
+        assets[asset] = a;
+        _assetIds.push(asset);
+    }
+
     function _addRelayer(address relayer) private {
         if (relayer == address(0)) revert BadTarget();
-        if (!isRelayer[relayer]) {
-            isRelayer[relayer] = true;
-            ++relayerCount;
+        if (_relayerIndex[relayer] == 0) {
+            _relayers.push(relayer);
+            _relayerIndex[relayer] = _relayers.length;
             emit RelayerAdded(relayer);
         }
     }
 
     function _applySetting(uint256 nonce, uint8 kind, address target, uint256 value) private {
-        AssetInfo storage a = assets[uint8(uint160(target))];
+        Asset storage a = assets[uint32(uint160(target))];
         if (kind == BridgeTypes.SET_CAP) a.cap = value;
         else if (kind == BridgeTypes.SET_DAILY_LIMIT) a.dailyLimit = value;
-        else a.minAmount = value;
+        else if (kind == BridgeTypes.SET_MIN_AMOUNT) a.minAmount = value;
+        else a.open = value == 1;
         emit SettingApplied(nonce, kind, target, value);
     }
 

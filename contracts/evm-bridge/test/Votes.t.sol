@@ -6,20 +6,8 @@ import "./Base.t.sol";
 contract VotesTest is BaseTest {
     address constant A0 = address(0); // asset 0 as a target
 
-    function carry(uint256 nonce) internal {
-        SvmBridgeHub.Action memory a = hub.action(nonce);
-        T.ValidatorSet memory set = activeSet();
-        T.Sig[] memory s = stored(set, hub.actionDigest(nonce));
-        vm.prank(relayer);
-        if (a.kind == T.PAUSE) minter.pause(nonce, set, s);
-        else if (a.kind == T.UNPAUSE) minter.unpause(nonce, set, s);
-        else if (a.kind == T.MIGRATE) minter.migrate(nonce, a.target, set, s);
-        else if (a.kind == T.REMOVE_RELAYER) minter.removeRelayer(nonce, a.target, set, s);
-        else minter.queueSetting(nonce, a.kind, a.target, a.value, set, s);
-    }
-
     function cap() internal view returns (uint256 c) {
-        (c,,) = minter.assets(T.STEEM);
+        c = minter.assetInfo(T.STEEM).cap;
     }
 
     function apply_(uint256 nonce) internal {
@@ -126,7 +114,7 @@ contract VotesTest is BaseTest {
         vm.expectRevert(BridgeMinter.StaleNonce.selector);
         vm.prank(relayer);
         minter.applySetting(up);
-        (, uint256 limit,) = minter.assets(T.STEEM);
+        uint256 limit = minter.assetInfo(T.STEEM).dailyLimit;
         assertEq(limit, 1_000 * ONE);
     }
 
@@ -365,9 +353,8 @@ contract VotesTest is BaseTest {
         n = vote(T.SET_MIN_AMOUNT, A0, 5 * ONE, who(0, 1, 2));
         apply_(n);
         carry(n);
-        assertEq(hub.minAmount(T.STEEM), 5 * ONE);
-        (,, uint256 min) = minter.assets(T.STEEM);
-        assertEq(min, 5 * ONE);
+        assertEq(tokens.token(T.STEEM).minAmount, 5 * ONE);
+        assertEq(minter.assetInfo(T.STEEM).minAmount, 5 * ONE);
     }
 
     function test_onlyGovChangesController() public {
@@ -410,20 +397,7 @@ contract VotesTest is BaseTest {
         minter.returnTokens(T.STEEM, 5 * ONE, alice); // not confirmed yet
         carry(vote(T.PAUSE, address(0), 0, who(0, 1, 2)));
 
-        address[] memory r = new address[](1);
-        r[0] = relayer;
-        vm.chainId(REMOTE);
-        BridgeMinter next = new BridgeMinter(
-            activeSet(),
-            address(hub),
-            address(custody),
-            address(minter),
-            [address(wSTEEM), address(wSBD)],
-            minterAssets(),
-            [uint256(48 hours), 48 hours, 7 days],
-            r
-        );
-        vm.chainId(LOCAL);
+        BridgeMinter next = replacement();
         uint256 n = vote(T.MIGRATE, address(next), 0, who(0, 1, 2));
         carry(n);
         vm.warp(block.timestamp + 7 days - 1);
@@ -437,6 +411,9 @@ contract VotesTest is BaseTest {
         assertEq(minter.migratedTo(), address(next));
         confirmAction(n, relayer, who(0, 1, 2));
         assertEq(hub.minter(), address(next));
+        assertEq(next.setHash(), minter.setHash());
+        assertTrue(next.isRelayer(relayer));
+        assertEq(next.highestNonce(), n);
 
         // A delivery made by the old contract can't be repeated on the new one.
         BridgeMinter old = minter;
@@ -465,6 +442,70 @@ contract VotesTest is BaseTest {
         vm.expectRevert(BridgeMinter.Migrated.selector);
         vm.prank(relayer);
         old.pause(200, set, s);
+    }
+
+    function replacement() internal returns (BridgeMinter next) {
+        T.ValidatorSet memory none;
+        vm.chainId(REMOTE);
+        next = new BridgeMinter(
+            none,
+            address(hub),
+            address(custody),
+            LOCAL,
+            address(minter),
+            new T.Token[](0),
+            [uint256(48 hours), 48 hours, 7 days]
+        );
+        vm.chainId(LOCAL);
+    }
+
+    /// The replacement takes over what is there when the migration ends, not when it was deployed.
+    function test_replacementTakesOverLaterChanges() public {
+        MockToken usdt = new MockToken("Tether USD", "USDT", 18);
+        usdt.mint(alice, 1_000 * ONE);
+        BridgeMinter next = replacement();
+        uint256 n = vote(T.MIGRATE, address(next), 0, who(0, 1, 2));
+        carry(n);
+        uint32 id = addToken(T.Token(REMOTE, address(usdt), 18, "Tether USD", "USDT", 1_000 * ONE, 500 * ONE, ONE));
+        vm.startPrank(alice);
+        usdt.approve(address(vault), 1_000 * ONE);
+        minter.depositTokens(id, 300 * ONE, bob);
+        vm.stopPrank();
+        vm.expectRevert(BridgeMinter.OnlyPrevious.selector);
+        next.adopt();
+        vm.warp(block.timestamp + 7 days);
+        vm.prank(relayer);
+        minter.applySetting(n);
+        assertEq(next.assetIds().length, 4);
+        assertEq(address(next.vault()), address(vault));
+        assertEq(vault.controller(), address(next));
+        assertEq(next.assetInfo(id).cap, 1_000 * ONE);
+        vm.expectRevert(BridgeVault.OnlyController.selector);
+        vm.prank(alice);
+        minter.depositTokens(id, 10 * ONE, bob); // the old one is out
+        vm.prank(alice);
+        next.depositTokens(id, 200 * ONE, bob); // same approval as before
+        assertEq(vault.locked(address(usdt)), 500 * ONE);
+        // A token listed afterwards still lands where SteemVM expects it.
+        confirmAction(n, relayer, who(0, 1, 2));
+        minter = next;
+        MockToken late = new MockToken("Late", "LATE", 18);
+        id = addToken(T.Token(LOCAL, address(late), 18, "Late", "LATE", ONE, ONE, 1));
+        assertEq(next.tokenOf(id), tokens.token(id).remoteToken);
+    }
+
+    function test_replacementMustNameThisContract() public {
+        BridgeMinter mine = minter;
+        minter = replacement(); // replaces mine
+        BridgeMinter wrong = replacement(); // replaces the other one
+        minter = mine;
+        uint256 n = vote(T.MIGRATE, address(wrong), 0, who(0, 1, 2));
+        carry(n);
+        vm.warp(block.timestamp + 7 days);
+        vm.expectRevert(BridgeMinter.OnlyPrevious.selector);
+        vm.prank(relayer);
+        minter.applySetting(n);
+        assertEq(wSTEEM.minter(), address(minter));
     }
 
     // -- attack drill

@@ -9,10 +9,32 @@ import {SvmBridgeCustody} from "../src/SvmBridgeCustody.sol";
 import {SvmBridgeHub} from "../src/SvmBridgeHub.sol";
 import {SvmBridgeSets} from "../src/SvmBridgeSets.sol";
 import {SvmBridgeRpcs} from "../src/SvmBridgeRpcs.sol";
+import {SvmBridgeTokens} from "../src/SvmBridgeTokens.sol";
 import {BridgeMinter} from "../src/BridgeMinter.sol";
+import {BridgeVault} from "../src/BridgeVault.sol";
 import {WrappedToken} from "../src/WrappedToken.sol";
 
-contract MockSBD is ERC20("SBD", "SBD") {
+contract MockToken is ERC20 {
+    uint8 immutable _d;
+    bool public takesFee;
+
+    constructor(string memory n, string memory s, uint8 d) ERC20(n, s) {
+        _d = d;
+    }
+
+    function decimals() public view override returns (uint8) {
+        return _d;
+    }
+
+    function setFee(bool on) external {
+        takesFee = on;
+    }
+
+    function _update(address from, address to, uint256 v) internal override {
+        super._update(from, to, v);
+        if (takesFee && from != address(0) && to != address(0)) super._update(to, address(0), v / 100);
+    }
+
     function mint(address to, uint256 a) external {
         _mint(to, a);
     }
@@ -103,14 +125,18 @@ abstract contract BaseTest is Test {
 
     Val[] vals;
     mapping(address signer => uint256) keyFor;
-    MockSBD sbd;
+    MockToken sbd;
+    MockToken sherpa;
     SvmBridgeCustody custody;
     SvmBridgeHub hub;
     SvmBridgeSets sets;
     SvmBridgeRpcs rpcs;
+    SvmBridgeTokens tokens;
     BridgeMinter minter;
+    BridgeVault vault;
     WrappedToken wSTEEM;
     WrappedToken wSBD;
+    WrappedToken wSHERPA;
     address alice = makeAddr("alice");
     address bob = makeAddr("bob");
     address relayer;
@@ -138,6 +164,7 @@ abstract contract BaseTest is Test {
         deployMinter();
         vm.deal(alice, 1_000_000 * ONE);
         sbd.mint(alice, 100_000 * ONE);
+        sherpa.mint(alice, 10_000_000 * ONE);
         joinRelayer(0);
         relayer = vals[0].op;
     }
@@ -162,21 +189,27 @@ abstract contract BaseTest is Test {
     }
 
     function deployAll() internal {
-        sbd = new MockSBD();
-        // The three addresses depend on each other, so predict them. "bsc-deployer" is a separate account,
+        sbd = new MockToken("SBD", "SBD", 18);
+        sherpa = new MockToken("Sherpa", "SHERPA", 18);
+        // The four addresses depend on each other, so predict them. "bsc-deployer" is a separate account,
         // as on the real remote chain.
-        address hubAddr = vm.computeCreateAddress(address(this), vm.getNonce(address(this)) + 1);
+        address hubAddr = vm.computeCreateAddress(address(this), vm.getNonce(address(this)) + 2);
         address minterAddr = vm.computeCreateAddress(bscDeployer(), vm.getNonce(bscDeployer()));
-        custody = new SvmBridgeCustody(
-            hubAddr, GOV, sbd, 48 hours, [uint256(25_000 * ONE), 100 * ONE], [uint256(5_000 * ONE), 50 * ONE]
-        );
+        T.Token[] memory list = firstTokens();
+        address[] memory a = new address[](list.length);
+        uint256[] memory caps = new uint256[](list.length);
+        uint256[] memory limits = new uint256[](list.length);
+        for (uint256 i; i < list.length; ++i) {
+            (a[i], caps[i], limits[i]) = (list[i].token, list[i].cap, list[i].dailyLimit);
+        }
+        custody = new SvmBridgeCustody(hubAddr, GOV, 48 hours, a, caps, limits);
+        tokens = new SvmBridgeTokens(hubAddr, custody, REMOTE, minterAddr, list);
         SvmBridgeHub.Config memory c;
         c.custody = custody;
         c.gov = GOV;
         c.remoteChainId = REMOTE;
         c.minter = minterAddr;
-        c.remoteTokens = [vm.computeCreateAddress(minterAddr, 1), vm.computeCreateAddress(minterAddr, 2)];
-        c.minAmounts = [uint256(ONE), ONE / 10];
+        c.tokens = tokens;
         c.raiseDelay = 48 hours;
         c.unpauseDelay = 48 hours;
         c.setInterval = 24 hours;
@@ -193,9 +226,11 @@ abstract contract BaseTest is Test {
         return makeAddr("bsc-deployer");
     }
 
-    function minterAssets() internal pure returns (BridgeMinter.AssetInfo[2] memory a) {
-        a[0] = BridgeMinter.AssetInfo(25_000 * ONE, 5_000 * ONE, ONE);
-        a[1] = BridgeMinter.AssetInfo(100 * ONE, 50 * ONE, ONE / 10);
+    function firstTokens() internal view returns (T.Token[] memory t) {
+        t = new T.Token[](3);
+        t[0] = T.Token(LOCAL, address(0), 18, "STEEM", "STEEM", 25_000 * ONE, 5_000 * ONE, ONE);
+        t[1] = T.Token(LOCAL, address(sbd), 18, "SBD", "SBD", 100 * ONE, 50 * ONE, ONE / 10);
+        t[2] = T.Token(LOCAL, address(sherpa), 18, "Sherpa", "SHERPA", 3_000_000 * ONE, 500_000 * ONE, 100 * ONE);
     }
 
     function deployMinter() internal {
@@ -206,16 +241,17 @@ abstract contract BaseTest is Test {
             set,
             address(hub),
             address(custody),
+            LOCAL,
             address(0),
-            [address(0), address(0)],
-            minterAssets(),
-            [uint256(48 hours), 48 hours, 7 days],
-            new address[](0)
+            firstTokens(),
+            [uint256(48 hours), 48 hours, 7 days]
         );
         vm.chainId(LOCAL);
         assertEq(address(minter), hub.minter());
-        wSTEEM = minter.wSTEEM();
-        wSBD = minter.wSBD();
+        vault = minter.vault();
+        wSTEEM = WrappedToken(minter.tokenOf(T.STEEM));
+        wSBD = WrappedToken(minter.tokenOf(T.SBD));
+        wSHERPA = WrappedToken(minter.tokenOf(T.SHERPA));
     }
 
     // -- helpers
@@ -312,9 +348,16 @@ abstract contract BaseTest is Test {
     }
 
     function outSbd(address from, address to, uint256 amount, uint256 fee) internal returns (uint256 id) {
+        return outToken(T.SBD, from, to, amount, fee);
+    }
+
+    function outToken(uint32 asset, address from, address to, uint256 amount, uint256 fee)
+        internal
+        returns (uint256 id)
+    {
         vm.startPrank(from);
-        sbd.approve(address(custody), amount);
-        id = hub.bridgeOut{value: fee}(T.SBD, to, amount, fee);
+        ERC20(custody.tokenOf(asset)).approve(address(custody), amount);
+        id = hub.bridgeOut{value: fee}(asset, to, amount, fee);
         vm.stopPrank();
     }
 
@@ -347,8 +390,8 @@ abstract contract BaseTest is Test {
         }
     }
 
-    function sendOut(uint8 asset, address to, uint256 amount) internal returns (uint256 id) {
-        id = asset == T.STEEM ? outSteem(alice, to, amount, 0) : outSbd(alice, to, amount, 0);
+    function sendOut(uint32 asset, address to, uint256 amount) internal returns (uint256 id) {
+        id = asset == T.STEEM ? outSteem(alice, to, amount, 0) : outToken(asset, alice, to, amount, 0);
         signWithdrawal(id, who(0, 1, 2));
         deliver(id);
         confirmDelivery(id, who(0, 1, 2));
@@ -392,6 +435,38 @@ abstract contract BaseTest is Test {
         }
     }
 
+    /// @dev Carries a passed action to BNB with the signatures stored on the hub.
+    function carry(uint256 nonce) internal {
+        SvmBridgeHub.Action memory a = hub.action(nonce);
+        T.ValidatorSet memory set = activeSet();
+        T.Sig[] memory s = stored(set, hub.actionDigest(nonce));
+        uint32 asset = uint32(uint160(a.target));
+        T.Token memory t = a.kind == T.ADD_TOKEN ? tokens.token(asset).info : firstTokens()[0];
+        vm.chainId(REMOTE); // addToken compares the token's home with the chain it's on
+        vm.prank(relayer);
+        if (a.kind == T.PAUSE) minter.pause(nonce, set, s);
+        else if (a.kind == T.UNPAUSE) minter.unpause(nonce, set, s);
+        else if (a.kind == T.MIGRATE) minter.migrate(nonce, a.target, set, s);
+        else if (a.kind == T.REMOVE_RELAYER) minter.removeRelayer(nonce, a.target, set, s);
+        else if (a.kind == T.ADD_TOKEN) minter.addToken(nonce, asset, t, set, s);
+        else minter.queueSetting(nonce, a.kind, a.target, a.value, set, s);
+        vm.chainId(LOCAL);
+    }
+
+    /// @dev Describes a token, votes it in, carries it and confirms that.
+    function addToken(T.Token memory t) internal returns (uint32 asset) {
+        vm.prank(vals[0].signer);
+        asset = tokens.describe(t);
+        uint256 n = vote(T.ADD_TOKEN, T.assetTarget(asset), uint256(T.tokenHash(t)), who(0, 1, 2));
+        carry(n);
+        confirmAction(n, relayer, who(0, 1, 2));
+    }
+
+    function pay(uint256 number) internal {
+        vm.prank(vals[0].signer);
+        hub.payOut(address(minter), number);
+    }
+
     function confirmAction(uint256 nonce, address carrier, uint256[] memory w) internal {
         SvmBridgeHub.CarriedFact[] memory f = new SvmBridgeHub.CarriedFact[](1);
         f[0] = SvmBridgeHub.CarriedFact(nonce, carrier);
@@ -426,9 +501,18 @@ abstract contract BaseTest is Test {
     }
 
     function backed() internal view {
-        assertLe(wSTEEM.totalSupply(), custody.locked(T.STEEM), "wSTEEM not backed");
-        assertLe(wSBD.totalSupply(), custody.locked(T.SBD), "wSBD not backed");
         assertGe(address(custody).balance, custody.locked(T.STEEM) + custody.fees(), "STEEM missing");
-        assertGe(sbd.balanceOf(address(custody)), custody.locked(T.SBD), "SBD missing");
+        SvmBridgeTokens.Listed[] memory l = tokens.listed();
+        for (uint256 i; i < l.length; ++i) {
+            SvmBridgeTokens.Row memory r = l[i].row;
+            if (r.info.chainId == LOCAL) {
+                assertLe(ERC20(r.remoteToken).totalSupply(), custody.locked(l[i].asset), "minted on BNB, not locked");
+                if (l[i].asset == T.STEEM) continue;
+                assertGe(ERC20(r.svmToken).balanceOf(address(custody)), custody.locked(l[i].asset), "token missing");
+            } else {
+                assertLe(ERC20(r.svmToken).totalSupply(), vault.locked(r.remoteToken), "minted on SteemVM, not locked");
+                assertGe(ERC20(r.remoteToken).balanceOf(address(vault)), vault.locked(r.remoteToken), "vault short");
+            }
+        }
     }
 }
