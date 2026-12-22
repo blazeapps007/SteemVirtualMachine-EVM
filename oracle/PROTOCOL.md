@@ -589,6 +589,9 @@ language must do exactly the same way:
 - **Never sign what only the hub or a public RPC says.** Compute digests locally. Read withdrawals from the operator's own node,
   and recompute a validator set from stake at the set's block. If the node no longer has that block, compare with current stake,
   allowing 50 points per weight.
+- **Tokens:** read the list from `SvmBridgeTokens.listed()` on the operator's own node. Hold back the confirmation of a transfer whose
+  token isn't on it yet. Before confirming `ADD_TOKEN`, check that two providers show the token at `wrappedAt(asset)` (home SteemVM) or at
+  its own address (home BNB). Amounts have the token's own decimals.
 - **BNB records:** two different providers, finalized blocks, two requests each (finalized height first, then `snapshot`).
   On a contradiction ask a third and take the majority.
 - **Turns:** sort addresses by `keccak256(utf8(item) ‖ address)`. The turn number is `floor((now − start) / length) mod count`, and
