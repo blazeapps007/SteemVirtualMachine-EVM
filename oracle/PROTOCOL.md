@@ -579,3 +579,29 @@ the same gateway, and its payouts, whose withdrawal IDs collide with this chain'
 Implementations: `oracle/go/relayer/anchor.go`, `oracle/python/src/steemvm_oracle/relayer.py`
 (`verify_steem_anchor`, `_anchored_cursor`), `oracle/js/src/steemAnchor.ts`. Each has the same
 tests.
+
+## 13. Bridge to BNB Chain
+
+Specified in `docs/evm-bridge/SPEC.md`; the Go client (`oracle/go/evmbridge/`) is the reference. What a client in another
+language must do exactly the same way:
+
+- **Weights and digests:** reproduce `oracle/evmbridge/vectors.json`. Contract ABIs are in `oracle/evmbridge/abi/`.
+- **Never sign what only the hub or a public RPC says.** Compute digests locally. Read withdrawals from the operator's own node,
+  and recompute a validator set from stake at the set's block. If the node no longer has that block, compare with current stake,
+  allowing 50 points per weight.
+- **BNB records:** two different providers, finalized blocks, two requests each (finalized height first, then `snapshot`).
+  On a contradiction ask a third and take the majority.
+- **Turns:** sort addresses by `keccak256(utf8(item) ‖ address)`. The turn number is `floor((now − start) / length) mod count`, and
+  only that relayer may send. `length` is 20 s (60 s on Sepolia). `address` is the relayer's operator address. In item names the
+  contract address is the EIP-55 string:
+
+  | Item | Name | Start |
+  |---|---|---|
+  | Withdrawal | `deliver <minter> <id>` | when it first reached 7500 (`signaturesOf`) |
+  | Validator set | `set <set hash>` | the same |
+  | Action | `action <minter> <nonce>` | `passedAt` |
+  | End of a wait on BNB | `apply <minter> <nonce>` | `readyAt` + 5 s |
+
+- **Alarm:** stop signing at once, remember it across restarts, and vote to pause (SPEC §9).
+- **After a set change** repeat every report that isn't final yet: the hub then recounts it against the new set.
+- State is in `evm_bridge_state.json` and the generated key in `evm_bridge_key` (both in `ORACLE_STATE_DIR`).

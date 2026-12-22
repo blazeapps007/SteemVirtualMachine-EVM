@@ -111,6 +111,9 @@ func New(ctx context.Context, cfg Config, log Logger) (*Runner, error) {
 	}
 	if cfg.RemoteInterval == 0 {
 		cfg.RemoteInterval = 5 * time.Second
+		if hub.RemoteChainID == 11155111 { // Sepolia: 12-second blocks
+			cfg.RemoteInterval = 12 * time.Second
+		}
 	}
 	if cfg.Turn == 0 {
 		cfg.Turn = DefaultTurn(hub.RemoteChainID)

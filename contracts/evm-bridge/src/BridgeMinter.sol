@@ -54,6 +54,29 @@ contract BridgeMinter {
         uint256 value;
     }
 
+    struct ActionView {
+        uint256 nonce;
+        address relayer; // zero = not carried yet
+        uint64 blockNumber;
+        bytes32 actionHash;
+    }
+
+    /// @dev Everything an oracle needs, from one block and in one request.
+    struct Snapshot {
+        uint64 setNonce;
+        uint64 setBlock;
+        address setCarrier;
+        bytes32 setHash;
+        bool paused;
+        address migratedTo;
+        address previous;
+        uint256 supplySteem;
+        uint256 supplySbd;
+        Return[] returned;
+        Delivery[] deliveries;
+        ActionView[] actions;
+    }
+
     uint256 internal constant MAX_NONCE_JUMP = 256;
 
     WrappedToken public immutable wSTEEM;
@@ -357,7 +380,7 @@ contract BridgeMinter {
     }
 
     /// @notice Deliveries in the order they happened, from position `start` (0-based).
-    function deliveriesFrom(uint256 start, uint256 max) external view returns (Delivery[] memory out) {
+    function deliveriesFrom(uint256 start, uint256 max) public view returns (Delivery[] memory out) {
         out = new Delivery[](_span(start, max, _deliveries.length));
         for (uint256 i; i < out.length; ++i) {
             out[i] = _deliveries[start + i];
@@ -365,11 +388,36 @@ contract BridgeMinter {
     }
 
     /// @notice Return numbers `first`, `first` + 1, … (numbers start at 1).
-    function returnsFrom(uint256 first, uint256 max) external view returns (Return[] memory out) {
+    function returnsFrom(uint256 first, uint256 max) public view returns (Return[] memory out) {
         if (first == 0) first = 1;
         out = new Return[](_span(first - 1, max, _returns.length));
         for (uint256 i; i < out.length; ++i) {
             out[i] = _returns[first - 1 + i];
+        }
+    }
+
+    /// @notice The state oracles follow: returns from number `firstReturn`, deliveries from position
+    /// `firstDelivery`, at most `max` of each, and what was carried for the action `nonces`.
+    function snapshot(uint256 firstReturn, uint256 firstDelivery, uint256 max, uint256[] calldata nonces)
+        external
+        view
+        returns (Snapshot memory s)
+    {
+        s.setNonce = setNonce;
+        s.setBlock = setBlock;
+        s.setCarrier = setCarrier;
+        s.setHash = setHash;
+        s.paused = paused;
+        s.migratedTo = migratedTo;
+        s.previous = previous;
+        s.supplySteem = wSTEEM.totalSupply();
+        s.supplySbd = wSBD.totalSupply();
+        s.returned = returnsFrom(firstReturn, max);
+        s.deliveries = deliveriesFrom(firstDelivery, max);
+        s.actions = new ActionView[](nonces.length);
+        for (uint256 i; i < nonces.length; ++i) {
+            Carried storage c = carried[nonces[i]];
+            s.actions[i] = ActionView(nonces[i], c.relayer, c.blockNumber, c.actionHash);
         }
     }
 

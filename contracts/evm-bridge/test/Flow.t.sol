@@ -17,6 +17,38 @@ contract FlowTest is BaseTest {
         assertEq(uint8(statusOf(relayer)), uint8(SvmBridgeHub.RelayerStatus.Listed));
     }
 
+    /// @dev What the oracles read, in one request.
+    function test_snapshot() public {
+        sendOut(T.STEEM, bob, 10 * ONE);
+        sendOut(T.SBD, bob, 2 * ONE);
+        vm.startPrank(bob);
+        minter.returnTokens(T.STEEM, 3 * ONE, alice);
+        minter.returnTokens(T.STEEM, 4 * ONE, alice);
+        vm.stopPrank();
+        uint256[] memory nonces = new uint256[](2);
+        nonces[0] = vote(T.SET_MIN_AMOUNT, T.assetTarget(T.STEEM), 2 * ONE, who(0, 1, 2));
+        nonces[1] = 99;
+        T.ValidatorSet memory set = activeSet();
+        T.Sig[] memory sigs = stored(set, hub.actionDigest(nonces[0]));
+        vm.prank(relayer);
+        minter.queueSetting(nonces[0], T.SET_MIN_AMOUNT, T.assetTarget(T.STEEM), 2 * ONE, set, sigs);
+
+        BridgeMinter.Snapshot memory s = minter.snapshot(2, 0, 50, nonces);
+        assertEq(s.setNonce, 1);
+        assertEq(s.setHash, minter.setHash());
+        assertEq(s.supplySteem, 3 * ONE);
+        assertEq(s.supplySbd, 2 * ONE);
+        assertEq(s.returned.length, 1);
+        assertEq(s.returned[0].amount, 4 * ONE);
+        assertEq(s.deliveries.length, 2);
+        assertEq(s.deliveries[1].asset, T.SBD);
+        assertEq(s.actions[0].relayer, relayer);
+        assertEq(s.actions[0].nonce, nonces[0]);
+        assertEq(s.actions[1].relayer, address(0));
+        assertEq(minter.snapshot(1, 1, 1, nonces).returned.length, 1);
+        assertEq(minter.snapshot(3, 2, 50, nonces).deliveries.length, 0);
+    }
+
     function test_steemRoundTrip() public {
         uint256 before = alice.balance;
         uint256 id = outSteem(alice, bob, 100 * ONE, 3 * ONE);

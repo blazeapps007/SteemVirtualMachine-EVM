@@ -1,484 +1,239 @@
 # SteemVM EVM Bridge: Specification
 
-**Status:** Draft 1, 21 December 2026. No code exists yet. Every interface below can change until the
-audit starts.
-**First remote chain:** BNB Chain (EVM chain id 56). Testnet: BNB testnet (97).
-**Release names:** phase 1 = contracts on the running v0.0.9 chain; phase 2 = the `v0.0.9b` chain upgrade.
+**Status:** Draft 2, 22 December 2026. It replaces draft 1 and describes the code on branch `release/v0.0.9a`:
+contracts in `contracts/evm-bridge/`, the Go oracle in `oracle/go/evmbridge/`. Not audited, not on mainnet.
+**Phase 1 (`v0.0.9a`):** STEEM and SBD between SteemVM and BNB Chain (56), with contracts on the running v0.0.9 chain.
+**Phase 2 (`v0.0.9b`):** the SteemVM side moves into the chain; other tokens get their own bridge.
 
 ---
 
-## 1. Goals
+## 1. Overview
 
-- Move tokens both ways between SteemVM and BNB Chain: BNB tokens (USDT, BNB) to SteemVM, and SteemVM
-  tokens (STEEM, SBD, SHERPA) to BNB.
-- **Validators only sign.** They never hold BNB, pay BNB gas or run anything on BNB except read-only RPC
-  calls.
-- **All signatures are stored on SteemVM**, so they are public and anyone can collect them.
-- **Anyone can relay** a signed withdrawal to BNB and earn the user's relay fee, paid in STEEM on SteemVM.
-- The BNB vault trusts **validator weights that follow SteemVM stake**: they sum to 10000, threshold 7500.
-- **Nothing on either chain has an owner key.** Validator signatures change settings; a guardian can
-  only pause.
+- STEEM and SBD are **locked** on SteemVM. The same amount exists on BNB Chain as `wSTEEM` ("Wrapped STEEM") and `wSBD`
+  ("Wrapped SBD"), 18 decimals each. Returning them burns them and releases the original.
+- **Validators sign, relayers deliver.** Every signature is stored on SteemVM.
+- Validator weights follow stake. They sum to 10000, and **7500** is needed for everything except pausing (**6700**).
+- **No owner keys, no guardians, no proxies.** Settings change by validator vote.
+- Relayers are validators that switched relaying on. They are listed in the contracts and earn STEEM fees.
+- **There is no slashing in phase 1.** Users trust that validators with 7500 weight don't collude and don't lose their keys,
+  as with svm.bank. Limits bound the damage (§9).
 
-Non-goals: a light client, other chains (they reuse this design later), and tokens whose balances change
-on their own (fee-on-transfer, rebasing).
+Not goals: a light client, and tokens other than STEEM and SBD in phase 1.
 
-## 2. Two phases
+## 2. Contracts
 
-| | Phase 1: contracts (now, on v0.0.9) | Phase 2: `v0.0.9b` chain upgrade |
-|---|---|---|
-| Chain upgrade needed | **No.** Ordinary EVM contract deployments | Yes: governance proposal + upgrade height |
-| Where the SteemVM side lives | `SvmBridgeHub` + `SvmBridgeCustody` contracts | Module `x/oracle/evmbridge` + precompile `0x…0903`. `SvmBridgeCustody` stays |
-| How validators report | EVM transactions from their operator key, ~0.0001 STEEM gas each | Fee-exempt Cosmos messages, like today's Steem attestations |
-| Validator weights | Read by the hub from the staking precompile `0x…0800` | Computed by the module from x/staking |
-| Slashing | **None.** A validator that doesn't report is simply not counted | Missed duties feed x/oracle's miss counter. Launches **off**; governance turns it on |
-| Settings (tokens, limits) | 75% validator vote on the hub | Governance messages |
-| BNB contracts | Deployed once | **Unchanged.** Same vault, same signatures, same validator set |
-| Token addresses on SteemVM | Deployed once | **Unchanged** |
-| Where users approve tokens | `SvmBridgeCustody` | **Unchanged** (`SvmBridgeCustody`) |
-
-Phase 1 proves the protocol with real but capped value. Phase 2 removes the need for validators to hold
-gas, adds duty scoring and slashing, and puts settings under governance. Apps change one address: the
-hub's address becomes `0x…0903`, which has the same ABI for user and relayer functions (§9).
-
-## 3. Actors and trust
-
-| Actor | Can | Cannot |
-|---|---|---|
-| Validators with ≥7500 of 10000 weight | Mint on SteemVM (deposit attestations), release on BNB (withdrawal signatures), change limits, tokens and the validator set | Anything below 7500 |
-| Any validator above 2500 weight | Stall the bridge by not reporting or signing | Steal |
-| Relayer (anyone) | Submit signed withdrawals and set updates to BNB; earn the fee | Change a withdrawal's recipient or amount |
-| Guardian (one address per chain) | Pause | Unpause, move funds, change settings |
-| Governance (x/gov) | Phase 1: only through a chain upgrade, which can switch the custody contract's controller (§14) | Phase 1: nothing else |
-| Users | Deposit, withdraw, raise a relay fee, relay their own withdrawal | — |
-
-**The main risk:** validators holding 7500 weight can release everything locked. The value locked must stay
-well below the value of bonded stake (§11).
-
-## 4. Contracts
-
-### 4.1 On SteemVM (phase 1)
-
-| Contract | Job |
-|---|---|
-| `SvmBridgeCustody` | Holds every locked asset (native STEEM, SBD through its ERC-20 `0x…0901`, SHERPA) and the relay-fee escrow. It is the only minter and burner of SteemVM-side wrapped tokens. It obeys one `controller` address. Its `admin` is the x/gov module address `0x7b5Fe22B5446f7C62Ea27B8BD71CeF94e03f3dF2`, which has no private key; the admin can do one thing, `setController`. |
-| `SvmBridgeHub` | The protocol: validator set, attestations, signatures, withdrawal records, fees, limits, votes. It is custody's `controller` in phase 1 and holds no funds. |
-| `SvmWrappedToken` | ERC-20 with EIP-2612 permit for a BNB token on SteemVM, e.g. `USDT.bnb`. Only custody can mint or burn. |
-
-Splitting custody from the hub is the core of the phased approach: in phase 2 the funds, the token
-addresses and the users' approvals stay where they are. Only the controller changes.
-
-### 4.2 On BNB Chain (both phases)
-
-| Contract | Job |
-|---|---|
-| `BridgeVault` | Locks and releases BNB tokens, mints and burns wrapped SteemVM tokens, checks validator signatures, holds the token list and limits. No owner, no proxy. |
-| `WrappedTokenFactory` | Deploys a wrapped token with CREATE2 (predictable address). Only the vault can call it. |
-| `WrappedToken` | ERC-20 with permit for a SteemVM token on BNB, e.g. `STEEM.svm`. Only the vault can mint or burn. |
-
-### 4.3 Token kinds
-
-Each listed pair links a SteemVM token and a BNB token, with an **origin**:
-
-| Origin | On the origin chain | On the other chain | Example |
+| Chain | Contract | Job | Code size |
 |---|---|---|---|
-| `REMOTE` (BNB) | Locked in `BridgeVault` | `SvmWrappedToken` minted and burned by custody | USDT → `USDT.bnb` |
-| `SVM` (SteemVM) | Locked in `SvmBridgeCustody` | `WrappedToken` minted and burned by the vault | STEEM → `STEEM.svm` |
+| SteemVM | `SvmBridgeCustody` | Holds locked STEEM, SBD and relay fees, and counts withdrawals. Enforces the cap and daily release limit itself. Obeys one controller | 3.7 KB |
+| SteemVM | `SvmBridgeHub` | Transfers, signatures, confirmations, votes, relayers. The controller in phase 1. Holds no funds | 22.2 KB |
+| SteemVM | `SvmBridgeSets` | Bridge keys and validator sets, computed from the staking precompile `0x…0800`. Created by the hub | 10.9 KB |
+| SteemVM | `SvmBridgeRpcs` | The shared list of BNB RPC addresses. Created by the hub | 2.9 KB |
+| BNB | `BridgeMinter` | Checks signatures, mints and burns. Holds no funds | 14.1 KB |
+| BNB | `WrappedToken` ×2 | `wSTEEM` and `wSBD`: OpenZeppelin ERC-20 with permit. Only `BridgeMinter` mints, burns or hands over that right | |
 
-- Native coins use `address(0)`: native STEEM on SteemVM, native BNB on BNB.
-- **Decimals must be equal on both sides**, so amounts never need converting. Tokens that differ are not
-  listed in phase 1. (STEEM, SBD, BSC USDT and BNB all use 18.)
-- Before signing a listing, every oracle reads `decimals()` on both chains and refuses if they differ.
+`SvmBridgeSets` and `SvmBridgeRpcs` are separate only because one contract may not exceed 24 KB. The hub creates them and only
+the hub can change them, apart from registering a bridge key.
 
-## 5. Validator set
+Only the x/gov module address (`0x7b5Fe22B5446f7C62Ea27B8BD71CeF94e03f3dF2`, which has no private key) can change custody's
+controller or retire the hub, so either takes a chain upgrade.
 
-### 5.1 Who signs
+### 2.1 Every write function
 
-A validator's **signer** is the EVM address of its operator key, the key already in `oracle/.env`. A
-validator may register a different signer with `setSigner(address)` on the hub; it takes effect with the
-next validator-set update.
+Anything not listed doesn't exist: no admin withdrawal, no arbitrary call, no `delegatecall`, no code upgrade.
 
-### 5.2 Weights
+**`SvmBridgeHub`**
 
-Weights use the same integer algorithm as svm.bank (`oracle/go/multisig/apportion.go`) with two changes:
-the account name is replaced by the signer address (compared as a 160-bit number), and there is no
-40-account limit (that is a Steem rule; SteemVM allows up to 100 validators).
-
-1. Take bonded, unjailed validators with tokens > 0 (plus any in jail grace, §5.4). Sort by tokens desc,
-   then signer asc.
-2. `q_i = floor(10000 * t_i / T)`, `r_i = (10000 * t_i) mod T`.
-3. Give +1 to the `10000 − Σq_i` entries with the largest `r_i`, ties by signer asc.
-4. Minimum weight 1: each zero weight takes 1 from the current largest weight (ties by signer asc).
-5. Output signers sorted ascending with their weights. Threshold is the constant 7500.
-
-The hub reads stake from the staking precompile: `validators("BOND_STATUS_BONDED", page)` and
-`validator(address)`. Measured on mainnet 21 Dec 2026: listing all 13 bonded validators costs about
-45,600 gas; a non-validator address returns `status = 0`, `tokens = 0`.
-
-### 5.3 The set the vault holds
-
-The vault stores `setHash = keccak256(abi.encode(nonce, signers, weights))` and nothing else; callers pass the
-full set. **The hub counts everything against the set the vault holds now** (the *active set*). It learns
-about a new set only when the vault's `ValidatorSetUpdated` event is attested (§6.5).
-
-- **Signatures** count from any signer in the active set, even one that has unbonded, because the vault
-  will accept them. This keeps a handover from getting stuck.
-- **Attestations** (deposits, executions) count only from signers in the active set whose validator is
-  bonded and not jailed at that moment. An attestation can mint, so it needs stake behind it.
-
-### 5.4 When a new set is issued
-
-Anyone can call `proposeValidatorSet(chainId)`. The hub computes the set from live stake and records it as
-pending if **membership changed** or **any weight moved by more than 50**. Otherwise it reverts.
-
-- **Jail grace:** a validator in the active set that is now jailed is kept with its last stake for
-  `jailGraceBlocks` (default 14,400, about 24 h) after its `unbondingHeight`. A short downtime jail then causes no
-  update. Phase 1 can't tell a double-sign jail from a downtime jail; validators can force an update
-  sooner with a 75% vote.
-- **One pending set at a time.** It must be executed on BNB before another is proposed.
-- **Deadline:** a set must reach BNB well inside the 21-day unbonding period, while departed validators can
-  still be slashed. The hub emits `ValidatorSetOverdue` after 24 h pending; relayers and oracles log it.
-- The relayer who executes it is paid `setUpdateReward` STEEM from a reward pool anyone can fund.
-
-## 6. Flows
-
-### 6.1 BNB → SteemVM (1 USDT becomes 1 USDT.bnb)
-
-1. The user approves the vault and calls `deposit(USDT, amount, svmRecipient)`. The vault credits the amount
-   actually received (balance after minus before) and emits `Deposit`.
-2. Each oracle waits until the block is at or below BNB's `finalized` block (about 2 blocks behind on
-   21 Dec 2026), checks the log on **two independent RPCs**, then calls
-   `attestDeposit(chainId, nonce, token, sender, recipient, amount, txHash)` on the hub.
-3. Attestations are tallied per **fact hash**: the keccak of all those fields. Different facts for the same
-   nonce are tallied separately; only one can ever finalize.
-4. At 7500 → **finalized**. For a `REMOTE` token, custody mints `SvmWrappedToken` to the recipient. For an
-   `SVM` token coming home, custody releases the locked token.
-5. If the token is disabled or a limit would be exceeded, the deposit is **HELD**. Anyone can call
-   `retryDeposit(chainId, nonce)` later.
-
-No relayer is needed in this direction.
-
-### 6.2 SteemVM → BNB (1 USDT.bnb becomes 1 USDT)
-
-1. The user approves **custody** for the token and calls
-   `bridgeOut(chainId, svmToken, bnbRecipient, amount, relayFee)` on the hub, sending `relayFee` STEEM
-   as `msg.value` (plus `amount` when the token is native STEEM). Custody burns wrapped tokens or locks
-   `SVM` tokens. The hub stores withdrawal `id` (a global counter from 1) as **REQUESTED**.
-2. Each oracle builds the EIP-712 `Withdraw` message (§7), signs it offline with its signer key, and calls
-   `submitSignature(id, sig)`. The hub recovers the signer, checks it against the sender's registered
-   signer and stores the signature.
-3. When stored signatures from the active set reach 7500 weight → **READY**.
-4. A relayer reads `getSignatures(id)` and calls `execute(...)` on the vault, paying BNB gas and naming a
-   `payee` on SteemVM. The vault checks the signatures and releases (or mints) the tokens to the recipient.
-5. Oracles attest the vault's `Executed(id, payee)` event. At 7500 → **EXECUTED**, and custody pays the
-   relay fee to `payee`.
-
-**No refund and no cancel.** Signatures are public and never expire, so a refunded withdrawal could still
-be executed on BNB and paid twice. An unrelayed withdrawal stays executable forever. The user can raise
-the fee (`bumpRelayFee(id)`, payable) or relay it themselves. Relay fee 0 is allowed.
-
-If the active set changes before a withdrawal is executed, its signatures are recounted with the new
-weights. Signers that left need to sign again only if the rest don't reach 7500.
-
-### 6.3 Return trips
-
-- `USDT.bnb` → BNB: §6.2 with a `REMOTE` token. The vault releases locked USDT.
-- `STEEM.svm` → SteemVM: §6.1. The vault burns `STEEM.svm` on deposit; custody releases locked STEEM.
-
-### 6.4 Settings on the hub (phase 1)
-
-Validators vote with `vote(actionHash)`, where `actionHash` is the EIP-712 hash of the action under the
-**hub's** domain (§7.1). At 7500 weight of the active set, anyone calls the matching function with the
-action's fields:
-
-| Action | Effect | Delay |
+| Function | Who | Notes |
 |---|---|---|
-| `AddChain(chainId, vault, finalityNote)` | Enables a remote chain | none |
-| `SetToken(chainId, svmToken, remoteToken, origin, enabled, dailyLimit, cap, minAmount)` | Lists or edits a pair | **48 h** if it enables or raises a limit; lowering or disabling is immediate |
-| `SetGuardian(address)` | Replaces the hub guardian | 48 h |
-| `SetParams(jailGraceBlocks, setUpdateReward, …)` | Tunables | 48 h |
-| `ForceValidatorSet(chainId)` | Proposes a set now, skipping jail grace | none |
-| `Unpause()` | Lifts a guardian pause | none |
+| `bridgeOut(asset, to, amount, relayFee)` | Anyone | Asset 0 = STEEM, 1 = SBD. The fee is always STEEM. For SBD, first approve the **custody** contract |
+| `raiseRelayFee(id)` | Anyone | Adds the STEEM sent to a waiting transfer's fee |
+| `fundRewards()` | Anyone | Pays for set updates and settings |
+| `payOut(minter, number)` | A validator, or the recipient as a backup | Pays a finalized return |
+| `start()` | A registered validator, once | Needs 90% of stake registered |
+| `signWithdrawals`, `signSet` | A validator (active or pending set) | Stores signatures |
+| `signAction(nonce, kind, target, value, sig)` | A validator | One signature is the vote on both chains. Using the next free nonce creates the action |
+| `applyVote(nonce)` | A validator or listed relayer | Puts a passed vote into effect on SteemVM |
+| `describeRpc(provider, url)` | A validator | Records an address so it can be voted on |
+| `confirmReturns`, `confirmDeliveries`, `confirmActions`, `confirmSetUpdate` | A validator | Reports what happened on BNB |
+| `startSetUpdate()` | A listed relayer; any validator after twice the interval | Weights come from live stake; nobody can supply numbers |
+| `registerRelayer(minFee, payee)`, `leaveRelayer()` | A validator, for its own operator address | |
+| `dropRelayer(relayer)` | A validator | Only if that relayer's validator is jailed or not bonded |
+| `claimFees(relayer)` | The relayer, its bridge key or its payee | Paid to the payee |
+| `retire()` | Gov address | Phase 2 |
 
-Phase 2 replaces these votes with governance messages.
+**`SvmBridgeSets`:** `registerBridgeKey(operator, v, r, s)`, sent by the bridge key with the operator's signature.
+**`SvmBridgeCustody`:** `lock`, `release`, `addFees`, `payFee`, `setCap`, `setDailyLimit`, `cancelRaises` (controller only);
+`setController` (gov address only).
 
-### 6.5 Validator-set update
+**`BridgeMinter`**
 
-1. `proposeValidatorSet` records the pending set with `nonce = active.nonce + 1`.
-2. Oracles sign `UpdateValidatorSet` and submit it with `submitSetSignature(chainId, nonce, sig)`.
-3. At 7500 of the **current** active set, a relayer calls `updateValidatorSet(...)` on the vault.
-4. Oracles attest `ValidatorSetUpdated(nonce, setHash, payee)`. At 7500 of the current set, the hub
-   switches its active set and pays the reward.
+| Function | Who | Weight |
+|---|---|---|
+| `returnTokens(asset, amount, svmRecipient)` | **Anyone.** The only function open to the public; burns the caller's own tokens | — |
+| `deliver`, `updateValidatorSet`, `queueSetting`, `removeRelayer`, `migrate` | A listed relayer | 7500 |
+| `addRelayer` | A listed relayer, or the relayer being added | 7500 |
+| `pause` | A listed relayer | 6700 |
+| `unpause` | A listed relayer | 7500 after the wait, or 9000 at once |
+| `applySetting(nonce)` | A listed relayer | Already signed; only after its wait |
 
-### 6.6 Settings on the vault
+`snapshot(firstReturn, firstDelivery, max, nonces)` returns everything an oracle follows in one request: set, pause state, supplies,
+returns, deliveries and carried actions, all from the same block.
 
-Vault settings change only with validator signatures (§7.2): `SetToken`, `DeployWrapped`, `Unpause` and
-`Migrate`. Each carries a unique `nonce` that the vault marks as used. Delays: 48 h for enabling or raising a
-limit, 7 days for `Migrate`. Lowering a limit, disabling a token and `Unpause` are immediate. While the vault is
-paused, queued actions can't execute.
+## 3. Validators and weights
 
-### 6.7 Pause
+- **Bridge key.** Each validator registers a separate key, once, signed by its operator key. It signs and reports, so the bridge
+  never shares a transaction sequence with price votes. It can be replaced the same way.
+- **Weights** use the svm.bank algorithm (`oracle/go/multisig/apportion.go`, largest remainder, minimum 1, ties by address), without
+  Steem's 40-member limit. The hub computes them on chain.
+- **All bonded validators count, registered or not.** An unregistered one is listed under its operator address. So 7500 always
+  means 75% of all stake.
+- A jailed validator keeps its weight for 14,400 blocks (about 24 hours).
 
-- The **hub guardian** can pause the hub: `bridgeOut`, deposit finalization and fee payouts stop.
-  Attestations and signatures are still recorded, so nothing is lost. Unpause is a validator vote.
-- The **vault guardian** can pause the vault: `deposit`, `execute` and queued settings stop.
-  Unpause needs validator signatures.
+### 3.1 Updating the set on BNB
 
-## 7. EIP-712
+Needed when a validator joins or leaves, or a weight moves more than 50 points; at most once a day.
 
-### 7.1 Domains
+1. A relayer calls `startSetUpdate`. The hub computes the new set.
+2. Oracles compute the same weights from stake at that block and sign. The **current** set must sign with 7500.
+3. A relayer calls `updateValidatorSet` on BNB and earns the reward.
+4. Oracles confirm it once final. Either the old or the new set can confirm, so a handover can't get stuck when over 25% left.
 
-| Contract | Domain |
+## 4. STEEM or SBD to BNB
+
+1. The user calls `bridgeOut`. Custody locks the amount and gives it an id. The id counter lives in custody and never resets.
+2. Oracles read the request **from their own node**, compute the digest themselves and store signatures.
+3. At 7500, relayers take turns (§7). One calls `deliver`; the contract mints to the user.
+4. Oracles confirm the delivery once BNB has finalized it. The relay fee is credited to the relayer.
+
+There is **no refund or cancel**: a signature never expires, so a refunded transfer could be paid twice. A transfer over a limit
+waits. The user can raise the fee.
+
+## 5. Back to SteemVM
+
+1. The user calls `returnTokens`. The tokens are burned and the contract stores a numbered record.
+2. Oracles read the record from two providers, once its block is final, and confirm it.
+3. At 7500 it's final on SteemVM. **The payout is automatic:** the oracle that completed the 7500 sends it next; if it doesn't, the
+   others follow one by one. There is nothing to claim. The recipient can call `payOut` as a backup.
+
+Confirming never pays. A recipient that refuses STEEM, or a module account, only blocks its own payout.
+
+## 6. Votes
+
+One signature by a validator is its vote on both chains. Actions have a nonce; votes must pass within 7 days.
+
+| Kind | Action | On SteemVM | On BNB |
+|---|---|---|---|
+| 1 | Pause (6700) | At once, when the vote passes | When carried |
+| 2 | Unpause | 48 h after the pause, or at once with 9000 | Same |
+| 3, 4 | Cap, daily limit (`target` = asset) | Lower: at once. Raise: 48 h | Same |
+| 5 | Minimum transfer | At once | At once |
+| 6, 7 | Add, remove relayer | When confirmed on BNB | At once |
+| 8 | Migrate to a new `BridgeMinter` | When confirmed | 7 days; works while paused |
+| 20, 21 | Relayer's minimum balance, relay reward | 48 h | — |
+| 22, 23 | Add, remove an RPC address | 48 h; at once | — |
+
+- A raise goes to BNB first, so nothing is locked for a transfer BNB would refuse. **A pause cancels every raise that is waiting.**
+- An old signed action can't undo a newer one: per subject, only higher nonces count. A nonce may be at most 256 above the highest
+  one seen, so a signed action with a huge nonce can't block its subject.
+- **Oracles approve only relayers joining and leaving on their own.** Everything else needs the operator's command.
+
+## 7. Relayers
+
+Optional and off by default (`ORACLE_RELAYER_ENABLED`). A relayer is a validator using its own operator `0x` address, which needs
+a little BNB.
+
+- **Joining:** the oracle registers on SteemVM; every other oracle checks that the validator is bonded and that two providers show the
+  minimum balance (0.005 BNB); at 7500 a listed relayer carries it to BNB. If none does within 10 minutes, or the list is empty, the new
+  relayer carries its own.
+- **Turns:** for each item, the listed relayers that accept its fee and hold enough BNB are ordered by
+  `keccak256(item, address)`. Each turn lasts 20 seconds (60 on Sepolia) and turns repeat, so only one relayer may send at any moment.
+- **Stand-down:** before sending, the relayer asks two providers. A delivery in any block, final or not, stops everyone else. If that
+  block is dropped, the same relayer goes first again.
+- **Safety:** it simulates every transaction, raises the gas price on the same nonce when it isn't mined, and stops at
+  `ORACLE_RELAYER_MAX_BNB_PER_DAY`. It never affects price votes, Steem attestations or bridge signing.
+- **Leaving:** switch it off. A relayer whose validator has been jailed or unbonded for an hour is removed.
+- Users can't deliver their own transfer. If every relayer stops, transfers out wait until one returns.
+
+## 8. Reading BNB
+
+- A record counts only when **two different providers** report it in a **finalized** block. If they contradict each other, a third is asked
+  and the majority counts; without one, the oracle waits.
+- The list is on the hub, grouped by provider (company), and at least 3 providers must remain. Each validator starts from different ones,
+  chosen by its address. Oracles reload it every hour. `ORACLE_EVM_RPCS_<chain id>` replaces it for one operator.
+- Each reading is two plain requests per provider: the finalized height, then `snapshot`. No log queries: most free RPCs refuse them.
+
+## 9. Limits and safety
+
+- **Per token on each chain:** a cap, a daily limit on **net** flow (rolling 24 hours, in hourly steps) and a minimum. One transfer can't
+  exceed the daily limit. Custody enforces the release limit whatever the hub says.
+- **Suggested launch values:** caps 25,000 STEEM and 100 SBD, daily limit 5,000 STEEM.
+- **Alarm.** Every oracle compares both chains. If BNB shows a delivery SteemVM never requested, or more tokens exist than are locked, the
+  oracle stops signing at once, stays stopped after a restart, and votes to pause. The operator clears it with `bridge clear-alarm`.
+- **Pausing** stops mints, returns, payouts, set updates and raises. Signatures and confirmations are still recorded.
+
+| Attack | Result |
 |---|---|
-| `BridgeVault` | `{ name: "SteemVM Bridge", version: "1", chainId: 56, verifyingContract: <vault> }` |
-| `SvmBridgeHub` | `{ name: "SteemVM Bridge Hub", version: "1", chainId: 81630, verifyingContract: <hub> }` |
+| Bridge keys with 7500 weight stolen | The thief gets at most one daily limit per token and direction before the oracles pause; can't unpause for 48 hours |
+| Validators with 7500 weight collude, or their servers are taken over | Not stopped. Only the limits, and a chain upgrade for what's locked on SteemVM |
+| Validators above 33% refuse to pause | The pause fails |
+| A signature is replayed | Refused: ids and nonces work once, and signatures are bound to one chain and contract |
 
-The domain makes a signature useless on any other chain or contract.
+## 10. Signatures (EIP-712)
 
-### 7.2 Messages signed for the vault
+Domain for messages carried to BNB: name `SteemVM Bridge`, version `1`, chain id of BNB, address of `BridgeMinter`.
+Domain for registering a key: `SteemVM Bridge Hub`, version `1`, chain id 81630, address of `SvmBridgeHub`.
 
 ```
-Withdraw(uint256 id,address token,address to,uint256 amount)
+Deliver(uint256 id,uint8 asset,address to,uint256 amount)
 UpdateValidatorSet(uint64 nonce,address[] signers,uint16[] weights)
-SetToken(uint256 nonce,address token,uint8 origin,bool enabled,uint256 dailyLimit,uint256 minAmount)
-DeployWrapped(uint256 nonce,address svmToken,string name,string symbol,uint8 decimals)
-Unpause(uint256 nonce)
-Migrate(uint256 nonce,address newVault)
+Action(uint256 nonce,uint8 kind,address target,uint256 value)
+RegisterBridgeKey(address operator,address bridgeKey,uint256 nonce)
 ```
 
-- `Withdraw.token` is the **BNB-side** token address. The vault decides from its token list whether to
-  release or mint.
-- In `UpdateValidatorSet`, `signers` must be strictly ascending, `weights` must sum to 10000 and have
-  the same length, and `nonce` must equal the vault's nonce + 1.
-- Arrays are hashed as EIP-712 requires: `keccak256` of the concatenated 32-byte encoded elements.
+`v` is 27 or 28 and `s` is in the lower half. The stored set hash is `keccak256(abi.encode(nonce, signers, weights))`; signers ascend.
+On BNB, signatures carry the signer's index and must ascend. An RPC address's id is `keccak256(abi.encode(provider, url))`.
+`oracle/evmbridge/vectors.json` has weights and digests every client must reproduce. The Go and Solidity tests check it.
 
-### 7.3 Messages voted on the hub
+## 11. Oracle settings and commands
 
-The §6.4 actions, each as an EIP-712 struct with a trailing `uint256 nonce`, for example
-`SetToken(uint256 nonce,uint64 chainId,address svmToken,address remoteToken,uint8 origin,bool enabled,uint256 dailyLimit,uint256 cap,uint256 minAmount)`.
-Exact strings are fixed in draft 2 with the test vectors.
+Settings are in `oracle/.env.example`. The oracle needs its own node's **EVM JSON-RPC** (`[json-rpc] enable = true` in `app.toml`;
+it's off in the template). Its bridge key needs about 1 STEEM for gas: a report costs well under 0.001 STEEM.
 
-### 7.4 Signatures
+`steem-oracle-go bridge <command>`: `status`, `address`, `start`, `actions`, `approve`, `pause`, `unpause`, `set-cap`,
+`set-daily-limit`, `set-min`, `set-relayer-balance`, `set-relay-reward`, `add-rpc`, `remove-rpc`, `migrate`, `clear-alarm`. `run` starts the
+bridge without the Steem oracle, for testnets.
 
-65 bytes `r ‖ s ‖ v`, `v ∈ {27, 28}`. Contracts reject `s` in the upper half of the curve order (EIP-2) and
-the zero address. On `execute`, the relayer passes signatures with the index of each signer in the set;
-indices must be strictly ascending, so a signer can't count twice.
+## 12. Deployment
 
-## 8. Events
+`contracts/evm-bridge/tool` does this for testnets. The deployer keeps no rights.
 
-### 8.1 `BridgeVault`
+1. Work out the addresses from the deployer's nonces: custody, hub, `BridgeMinter`, and the tokens it creates.
+2. Deploy custody and the hub on SteemVM.
+3. Validators switch the bridge on; their oracles register keys. At 90% of stake, one validator calls `start`.
+4. Deploy `BridgeMinter` with exactly that set. The deployer must not send anything else on BNB before this.
+5. Relayers join, someone funds the rewards, and everyone checks source, set and settings before the first transfer.
 
-```solidity
-event Deposit(uint256 indexed nonce, address indexed token, address indexed sender, address svmRecipient, uint256 amount);
-event Executed(uint256 indexed id, address indexed token, address indexed to, uint256 amount, address payee);
-event ValidatorSetUpdated(uint64 indexed nonce, bytes32 setHash, address payee);
-event ActionQueued(uint256 indexed nonce, bytes32 actionHash, uint256 executableAt);
-event ActionExecuted(uint256 indexed nonce, bytes32 actionHash);
-event Paused(address guardian);
-event Unpaused(uint256 nonce);
-```
+## 13. Phase 2: `v0.0.9b`
 
-`payee` is the relayer's SteemVM address. The validators don't sign it, so any relayer can name itself.
+- The upgrade handler imports the active set, open withdrawals and signatures into module `x/oracle/evmbridge`, retires the hub, and makes
+  the module custody's controller (`CallEVM` as the gov address, as in `app/evm_reversal.go`). Locked funds, token addresses, approvals and
+  the BNB contracts don't change. Old returns are read from the retired hub.
+- Precompile `0x…0903` keeps the hub's user functions. It must accept STEEM sent with the call, which `0x…0900` doesn't: prototype first.
+- Reports become fee-free, governance sets the SteemVM side's settings, and missed duties are scored, switched off at first.
+- **Slashing for provably false signatures** comes before any outside tokens.
+- USDT, BNB and SHERPA use a separate vault contract, after a full audit.
 
-### 8.2 `SvmBridgeHub`
+## 14. Testing
 
-```solidity
-event DepositAttested(uint64 indexed chainId, uint256 indexed nonce, bytes32 factHash, address validator, uint16 weightSoFar);
-event DepositFinalized(uint64 indexed chainId, uint256 indexed nonce, address recipient, address svmToken, uint256 amount);
-event DepositHeld(uint64 indexed chainId, uint256 indexed nonce, uint8 reason);
-event WithdrawalRequested(uint256 indexed id, uint64 indexed chainId, address indexed sender, address svmToken, address remoteToken, address to, uint256 amount, uint256 relayFee);
-event SignatureSubmitted(uint256 indexed id, address indexed signer, uint16 weightSoFar);
-event WithdrawalReady(uint256 indexed id);
-event RelayFeeBumped(uint256 indexed id, uint256 newFee);
-event WithdrawalExecuted(uint256 indexed id, address payee, uint256 feePaid);
-event ValidatorSetProposed(uint64 indexed chainId, uint64 nonce, bytes32 setHash);
-event ValidatorSetActivated(uint64 indexed chainId, uint64 nonce, bytes32 setHash);
-event ValidatorSetOverdue(uint64 indexed chainId, uint64 nonce);
-event Voted(bytes32 indexed actionHash, address validator, uint16 weightSoFar);
-event Paused(address guardian);
-event Unpaused();
-```
+- `contracts/evm-bridge/forge.sh test`: unit, fuzz and invariant tests.
+- `go test ./oracle/go/evmbridge`: vectors, provider agreement, turns, saved state.
+- `contracts/evm-bridge/testnet/testnet.sh`: a copy of mainnet with five validators (`SteemVM-Testnet-81631`), bridged to a local chain or
+  to Sepolia. The testnet binary needs the build tag `bridgetestnet`, which changes the EVM chain ID to 81631; the normal build stays 81630.
 
-## 9. Hub interface (`ISvmBridge`)
+## 15. Open decisions
 
-The **user and relayer** part of this interface is the ABI that precompile `0x…0903` keeps in phase 2.
-The validator functions move to Cosmos messages in phase 2.
-
-```solidity
-interface ISvmBridge {
-    // users
-    function bridgeOut(uint64 chainId, address svmToken, address to, uint256 amount, uint256 relayFee) external payable returns (uint256 id);
-    function bumpRelayFee(uint256 id) external payable;
-    function retryDeposit(uint64 chainId, uint256 nonce) external;
-
-    // relayers and apps (read)
-    function getWithdrawal(uint256 id) external view returns (Withdrawal memory);
-    function getSignatures(uint256 id) external view returns (address[] memory signers, bytes[] memory sigs, uint256[] memory setIndex);
-    function getDeposit(uint64 chainId, uint256 nonce) external view returns (DepositRecord memory);
-    function activeSet(uint64 chainId) external view returns (uint64 nonce, address[] memory signers, uint16[] memory weights);
-    function pendingSet(uint64 chainId) external view returns (uint64 nonce, address[] memory signers, uint16[] memory weights, bytes[] memory sigs);
-    function tokenPair(uint64 chainId, address svmToken) external view returns (TokenPair memory);
-    function readyWithdrawals(uint256 fromId, uint256 limit) external view returns (uint256[] memory ids);
-
-    // validators (phase 1 only)
-    function attestDeposit(uint64 chainId, uint256 nonce, address remoteToken, address sender, address recipient, uint256 amount, bytes32 txHash) external;
-    function submitSignature(uint256 id, bytes calldata sig) external;
-    function attestExecuted(uint64 chainId, uint256 id, address payee, bytes32 txHash) external;
-    function submitSetSignature(uint64 chainId, uint64 nonce, bytes calldata sig) external;
-    function attestSetUpdated(uint64 chainId, uint64 nonce, address payee, bytes32 txHash) external;
-    function vote(bytes32 actionHash) external;
-    function setSigner(address signer) external;
-
-    // anyone
-    function proposeValidatorSet(uint64 chainId) external;
-    function fundRewardPool() external payable;
-
-    // guardian
-    function pause() external;
-}
-```
-
-## 10. Vault interface (`IBridgeVault`)
-
-```solidity
-interface IBridgeVault {
-    struct ValidatorSet { uint64 nonce; address[] signers; uint16[] weights; }
-
-    function deposit(address token, uint256 amount, address svmRecipient) external;
-    function depositNative(address svmRecipient) external payable;
-
-    function execute(uint256 id, address token, address to, uint256 amount, address payee,
-                     ValidatorSet calldata set, uint256[] calldata setIndex, bytes[] calldata sigs) external;
-    function updateValidatorSet(ValidatorSet calldata next, address payee,
-                     ValidatorSet calldata current, uint256[] calldata setIndex, bytes[] calldata sigs) external;
-    function queueAction(bytes calldata action, ValidatorSet calldata set, uint256[] calldata setIndex, bytes[] calldata sigs) external;
-    function executeAction(uint256 nonce) external;
-
-    function pause() external;              // guardian only
-    function setHash() external view returns (bytes32);
-    function executed(uint256 id) external view returns (bool);
-}
-```
-
-## 11. Limits and safety
-
-- **Value cap.** Each pair has a `cap` on the total outstanding (locked on one side, minted on the other) and a
-  `dailyLimit` on releases per rolling 24 h, on both chains. The launch cap is set far below the bonded stake's
-  value. Phase 2 adds a cap in USD against the bonded stake's value, using the price feed `0x…0902`.
-- **25% rule.** A validator above 2500 weight can stall the bridge alone. rme-validator is at 24.5% (December 2026);
-  launch requires every validator below 25%.
-- **Two RPCs.** Oracles attest a BNB event only if two independent RPCs return the same log at a finalized height.
-- **No owner, no proxy, no upgrade key** on any contract. Replacing the vault is `Migrate` with a 7-day delay.
-  Replacing the hub is a chain upgrade (§14).
-- **Reentrancy:** all fund-moving functions are `nonReentrant` and follow checks-effects-interactions.
-- **Invariants (tested):** per pair, outstanding wrapped ≤ locked on the other side; no withdrawal id
-  executes twice; 7499 weight fails and 7500 passes; a deposit nonce finalizes at most once.
-- **Spam:** `minAmount` per token. Phase 1 oracles pay ~0.0001 STEEM gas per report, so dust deposits
-  cost them; the minimum keeps that bounded.
-- **External audit** of all contracts before any mainnet deployment. The phase 2 module is audited before
-  `v0.0.9b`.
-
-## 12. Oracle duties
-
-Phase 1 adds one loop to each oracle client, alongside the Steem bridge and price feed:
-
-1. Read chains, pairs and the active set from the hub.
-2. Scan `BridgeVault` logs up to BNB's `finalized` block from a saved cursor. For each `Deposit`,
-   `Executed` and `ValidatorSetUpdated`, confirm it on a second RPC, then send the matching attestation.
-3. For each REQUESTED withdrawal and pending set the validator hasn't signed, sign and submit.
-4. Never sign a `SetToken` or `DeployWrapped` whose decimals don't match on both chains.
-
-New `oracle/.env` settings:
-
-| Setting | Meaning |
-|---|---|
-| `ORACLE_EVMBRIDGE_ENABLED` | `true` to run the loop |
-| `ORACLE_EVMBRIDGE_HUB` | Hub address (phase 1) |
-| `ORACLE_EVM_RPCS_56` | Comma-separated BNB RPCs; at least two independent providers |
-
-The validator's operator EVM address needs a small STEEM balance for gas in phase 1: 1 STEEM pays for about
-10,000 reports at today's 1.125 gwei. The Go client comes first; Python and JS follow. Launch needs
-oracles with at least 7500 weight running it.
-
-## 13. Relayer
-
-A standalone program with its own Docker profile. It needs a funded BNB key and a SteemVM payee address.
-It polls `readyWithdrawals`, skips fees below its minimum, simulates `execute`, submits, retries and also
-executes pending validator sets. Another relayer can copy a pending transaction and take the fee; the user is
-still paid correctly. The project runs the first relayer.
-
-## 14. Phase 2: moving to `v0.0.9b`
-
-The `v0.0.9b` upgrade handler does the move inside the upgrade block, using `EVMKeeper.CallEVM` with an
-arbitrary `from` address, as v0.0.9 did for the SHERPA reversal (`app/evm_reversal.go`):
-
-1. **Snapshot** the hub through its view functions: active and pending sets with signatures, every open
-   withdrawal with its signatures and fee, held deposits, finalized deposit nonces, executed ids, the reward
-   pool and settings. Import them into the `x/oracle/evmbridge` store.
-2. Call `hub.retire()` **as the gov address**. The hub then refuses every write.
-3. Call `custody.setController(<evmbridge module address>)` **as the gov address**. From now on only the
-   module can move custody's funds or mint and burn its wrapped tokens.
-4. Activate precompile `0x…0903` (add it to `active_static_precompiles`) with the §9 user and relayer ABI.
-5. Leave untouched: the BNB contracts, the validator set and its nonce, custody's balances, token addresses,
-   users' approvals and every stored signature.
-
-Deposit attestations still being tallied are not migrated: oracles re-scan and re-attest them as Cosmos
-messages.
-
-**After the upgrade:**
-- Validator reports become fee-exempt Cosmos messages (`MsgAttestEvmEvent`, `MsgSubmitSignature`), with
-  their own per-block cap in `app/ante_steembridge.go`. Validators no longer need gas.
-- Missed reports are scored with the grace-period logic of the Steem bridge (`oracle_report.go`) and feed
-  x/oracle's unified miss counter. A governance param turns slashing on once every validator has working
-  BNB RPCs.
-- Settings move to governance: `MsgAddChain`, `MsgSetToken`, `MsgUpdateParams`.
-- Clients switch on the chain version: v0.0.9 → hub contract, v0.0.9b → messages.
-- Still open for the phase 2 spec: how `0x…0903` moves ERC-20 funds through custody (a nested EVM call from
-  the precompile, or an EVM hook), and whether bridged BNB tokens also get a bank denom.
-
-**Emergency path in phase 1:** the guardian pauses; a chain upgrade proposal (2-day vote, 1 day expedited)
-points custody at a fixed hub. No key can do this outside governance.
-
-## 15. Test vectors
-
-`oracle/evmbridge/vectors.json`. Go, Python, JS and the Solidity tests must all pass it.
-
-```json
-{
-  "version": 1,
-  "domains": [{ "name": "SteemVM Bridge", "version": "1", "chainId": 56, "verifyingContract": "0x…", "separator": "0x…" }],
-  "typehashes": { "Withdraw": "0x…", "UpdateValidatorSet": "0x…" },
-  "messages": [{ "type": "Withdraw", "domain": 0, "value": { "id": "1", "token": "0x…", "to": "0x…", "amount": "1000000000000000000" },
-                 "structHash": "0x…", "digest": "0x…",
-                 "signatures": [{ "privateKey": "0x…(test key)", "signer": "0x…", "sig": "0x…" }] }],
-  "apportion": [{ "stakes": [{ "signer": "0x…", "tokens": "…" }], "signers": ["0x…"], "weights": [0] }],
-  "factHash": [{ "chainId": 56, "nonce": "1", "remoteToken": "0x…", "sender": "0x…", "recipient": "0x…", "amount": "…", "txHash": "0x…", "hash": "0x…" }]
-}
-```
-
-The apportion cases include ties in stake, ties in remainder, a validator with 1 wei of stake, 13 validators
-with mainnet's 21 Dec 2026 stakes, and 100 validators. Values are generated once the contracts exist.
-
-## 16. Testing and rollout
-
-1. Solidity contracts with Foundry: unit, fuzz and invariant tests, a BNB fork test with real USDT, and a
-   SteemVM-fork test of the hub against the real staking precompile.
-2. Go oracle loop and the relayer. Full round trip on the local devnet (SteemVM 81632 + anvil).
-3. Public testnet: SteemVM 81631 + BNB testnet 97, all validators invited.
-4. External audit.
-5. Mainnet phase 1: deploy the BNB vault and the SteemVM contracts with STEEM and USDT, low caps.
-6. Python and JS loops; raise caps gradually.
-7. Phase 2 spec, module, audit, then the `v0.0.9b` proposal.
-
-## 17. Open decisions
-
-1. **Guardians:** who holds the hub and vault guardian keys (one person, a small multisig of validators, …)?
-2. **Launch caps:** the first `cap` and `dailyLimit` for STEEM and USDT.
-3. **Bridge fee:** charge the Steem bridge's 0.25% for stakers? In phase 1 it could accumulate in custody and
-   reach stakers only after phase 2, because contracts can't pay x/distribution. Proposal: none in phase 1.
-4. **Reward pool:** who funds `setUpdateReward` in phase 1, and how much per update.
-5. **First tokens:** STEEM and USDT only, or also BNB, SBD and SHERPA?
-6. **Wrapped names:** `USDT.bnb` on SteemVM and `STEEM.svm` on BNB?
-7. **Python/JS validators:** wait for those clients, or ask those validators to switch to the Go profile for
-   launch?
-8. **Hub replacement in phase 1:** only a chain upgrade (as specified), or also a 75% validator vote with a 7-day
-   delay?
+1. **Audit** before mainnet: promised in the published plan.
+2. **Launch caps**, and who funds the relay rewards.
+3. **Bridge fee:** none in phase 1 is suggested, because contracts can't pay stakers.
+4. **Python and JS validators:** wait for their clients, or run the Go client.
+5. **Trading liquidity** on BNB Chain.

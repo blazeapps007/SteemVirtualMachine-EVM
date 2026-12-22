@@ -43,8 +43,29 @@ type cursors struct {
 	Delivery uint64 // next delivery position to read (from 0)
 }
 
-// readRemote reads stored records with plain calls: most free BNB RPCs refuse
-// log queries. The finalized height is read FIRST, so a record at or below it
+// minterSnapshot is BridgeMinter.Snapshot.
+type minterSnapshot struct {
+	SetNonce    uint64
+	SetBlock    uint64
+	SetCarrier  common.Address
+	SetHash     [32]byte
+	Paused      bool
+	MigratedTo  common.Address
+	Previous    common.Address
+	SupplySteem *big.Int
+	SupplySbd   *big.Int
+	Returned    []Return
+	Deliveries  []Delivery
+	Actions     []struct {
+		Nonce       *big.Int
+		Relayer     common.Address
+		BlockNumber uint64
+		ActionHash  [32]byte
+	}
+}
+
+// readRemote reads stored records with two plain calls: most free BNB RPCs
+// refuse log queries and limit how often they may be asked. The finalized height is read FIRST, so a record at or below it
 // was written in a block that can't be undone.
 func readRemote(ctx context.Context, c *ethclient.Client, minter common.Address, cur cursors, actions []uint64) (*remoteState, error) {
 	var s remoteState
@@ -52,59 +73,25 @@ func readRemote(ctx context.Context, c *ethclient.Client, minter common.Address,
 	if s.Finalized, err = finalized(ctx, c); err != nil {
 		return nil, err
 	}
-	get := func(dst any, method string, args ...any) {
-		if err != nil {
-			return
-		}
-		switch d := dst.(type) {
-		case *uint64:
-			*d, err = read1[uint64](ctx, c, &minterABI, minter, nil, method, args...)
-		case *bool:
-			*d, err = read1[bool](ctx, c, &minterABI, minter, nil, method, args...)
-		case *common.Address:
-			*d, err = read1[common.Address](ctx, c, &minterABI, minter, nil, method, args...)
-		case *common.Hash:
-			var b [32]byte
-			b, err = read1[[32]byte](ctx, c, &minterABI, minter, nil, method, args...)
-			*d = b
-		case *[]Return:
-			*d, err = read1[[]Return](ctx, c, &minterABI, minter, nil, method, args...)
-		case *[]Delivery:
-			*d, err = read1[[]Delivery](ctx, c, &minterABI, minter, nil, method, args...)
+	nonces := make([]*big.Int, len(actions))
+	for i, n := range actions {
+		nonces[i] = bigU(n)
+	}
+	v, err := read1[minterSnapshot](ctx, c, &minterABI, minter, nil, "snapshot",
+		bigU(cur.Return), bigU(cur.Delivery), big.NewInt(pageSize), nonces)
+	if err != nil {
+		return nil, err
+	}
+	s.SetNonce, s.SetBlock, s.SetHash, s.SetCarrier = v.SetNonce, v.SetBlock, v.SetHash, v.SetCarrier
+	s.Paused, s.MigratedTo, s.Previous = v.Paused, v.MigratedTo, v.Previous
+	s.Supply = [assetCount]*big.Int{v.SupplySteem, v.SupplySbd}
+	s.Returns, s.Deliveries = v.Returned, v.Deliveries
+	for _, x := range v.Actions {
+		if x.Relayer != (common.Address{}) {
+			s.Actions = append(s.Actions, carriedAction{x.Nonce.Uint64(), x.Relayer, x.BlockNumber, x.ActionHash})
 		}
 	}
-	get(&s.SetNonce, "setNonce")
-	get(&s.SetBlock, "setBlock")
-	get(&s.SetHash, "setHash")
-	get(&s.SetCarrier, "setCarrier")
-	get(&s.Paused, "paused")
-	get(&s.MigratedTo, "migratedTo")
-	get(&s.Previous, "previous")
-	get(&s.Returns, "returnsFrom", bigU(cur.Return), big.NewInt(pageSize))
-	get(&s.Deliveries, "deliveriesFrom", bigU(cur.Delivery), big.NewInt(pageSize))
-	for a := range uint8(assetCount) {
-		var token common.Address
-		get(&token, "tokenOf", a)
-		if err != nil {
-			return nil, err
-		}
-		if s.Supply[a], err = read1[*big.Int](ctx, c, &tokenABI, token, nil, "totalSupply"); err != nil {
-			return nil, err
-		}
-	}
-	for _, n := range actions {
-		if err != nil {
-			return nil, err
-		}
-		var out []any
-		if out, err = read(ctx, c, &minterABI, minter, nil, "carried", bigU(n)); err != nil {
-			return nil, err
-		}
-		if r := out[0].(common.Address); r != (common.Address{}) {
-			s.Actions = append(s.Actions, carriedAction{n, r, out[1].(uint64), out[2].([32]byte)})
-		}
-	}
-	return &s, err
+	return &s, nil
 }
 
 // agreed is what two providers both reported.

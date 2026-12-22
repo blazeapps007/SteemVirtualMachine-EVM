@@ -6,6 +6,7 @@ import (
 	"fmt"
 	"math/big"
 	"sort"
+	"strings"
 	"time"
 
 	"github.com/ethereum/go-ethereum"
@@ -140,8 +141,15 @@ func (l *relayLoop) membership(actions map[uint64]Action) error {
 		if me.OpenNonce == nil || me.OpenNonce.Sign() == 0 {
 			return true
 		}
-		a, ok := actions[me.OpenNonce.Uint64()]
-		return !ok || finished(a)
+		n := me.OpenNonce.Uint64()
+		a, ok := actions[n]
+		if !ok { // newer than the shared list, or finished long ago
+			var err error
+			if a, err = l.hub.Action(l.ctx, n); err != nil {
+				return false
+			}
+		}
+		return finished(a)
 	}
 	if !l.cfg.Relayer {
 		if me.Status == relayerNone || (me.Status == relayerLeaving && !stale()) || !l.due("leave") {
@@ -488,7 +496,11 @@ func (l *relayLoop) deliverJob(id uint64, w Withdrawal) (*job, error) {
 		what: fmt.Sprintf("transfer %d (%s %s)", id, Units(w.Amount), assetName(w.Asset)),
 		needed: func(ctx context.Context, c *ethclient.Client) (bool, common.Address, error) {
 			d, err := read1[bool](ctx, c, &minterABI, l.v.Minter, nil, "delivered", bigU(id))
-			return !d, common.Address{}, err
+			if err != nil || !d {
+				return !d, common.Address{}, err
+			}
+			who, err := deliveredBy(ctx, c, l.v.Minter, id)
+			return false, who, err
 		},
 		pack: func() ([]byte, error) {
 			sigs, err := l.signed(h, Threshold)
@@ -498,6 +510,22 @@ func (l *relayLoop) deliverJob(id uint64, w Withdrawal) (*job, error) {
 			return minterABI.Pack("deliver", bigU(id), w.Asset, w.To, w.Amount, l.set.set(), sigs)
 		},
 	}, nil
+}
+
+// deliveredBy finds who carried a recent delivery; zero if it's an old one.
+func deliveredBy(ctx context.Context, c *ethclient.Client, minter common.Address, id uint64) (common.Address, error) {
+	n, err := read1[*big.Int](ctx, c, &minterABI, minter, nil, "deliveryCount")
+	if err != nil {
+		return common.Address{}, err
+	}
+	from := max(0, n.Int64()-pageSize)
+	list, err := read1[[]Delivery](ctx, c, &minterABI, minter, nil, "deliveriesFrom", big.NewInt(from), big.NewInt(pageSize))
+	for _, d := range list {
+		if d.Id.Cmp(bigU(id)) == 0 {
+			return d.Relayer, err
+		}
+	}
+	return common.Address{}, err
 }
 
 func (l *relayLoop) setJob() (*job, error) {
@@ -680,7 +708,9 @@ func (l *relayLoop) tryJob(me RelayerInfo, j job) error {
 		return nil
 	}
 	left := l.cfg.Turn
-	if !j.self {
+	if it.seen != (common.Address{}) {
+		// Already on BNB: only watch that its block isn't dropped, until SteemVM knows.
+	} else if !j.self {
 		var who common.Address
 		who, left = turn(rankFirst(l.eligible(j.fee), j.key, it.first), it.start, time.Now(), l.cfg.Turn)
 		if who != l.operator || left < l.cfg.Turn/3 {
@@ -715,7 +745,7 @@ func (l *relayLoop) tryJob(me RelayerInfo, j job) error {
 			}
 		}
 		it.missed = 0
-		l.wait[j.key] = backoff{until: time.Now().Add(5 * time.Second)}
+		l.wait[j.key] = backoff{until: time.Now().Add(l.cfg.Turn / 2)}
 		return nil
 	}
 	if it.seen != (common.Address{}) { // it was there and is gone: a dropped block
@@ -723,9 +753,8 @@ func (l *relayLoop) tryJob(me RelayerInfo, j job) error {
 			return nil // or a provider that's a little behind: look again
 		}
 		it.first, it.seen, it.missed, it.start = it.seen, common.Address{}, 0, time.Now()
-		if it.first != l.operator {
-			return nil
-		}
+		l.log.Info("bridge relayer: a block with "+j.what+" was dropped", "goes_first", it.first)
+		return nil
 	}
 	if err := l.refreshSet(); err != nil {
 		return err
@@ -867,6 +896,9 @@ func (l *relayLoop) sendRemote(data []byte, wait time.Duration) (bool, error) {
 			return err
 		}
 		if err := l.remote.Send(l.ctx, tx); err != nil {
+			if strings.Contains(err.Error(), "underpriced") { // one from before a restart is stuck
+				l.lastNonce, l.lastPrice = nonce, percent(price, 150)
+			}
 			return err
 		}
 		l.lastNonce, l.lastPrice = nonce, price
