@@ -316,11 +316,13 @@ func (r *Runner) signWithdrawals(ctx context.Context) error {
 			r.log.Info("bridge: signed transfers to BNB", "ids", fmt.Sprint(ids))
 			r.mark(keys...)
 		} else if len(ids) > 1 { // find the one that's in the way
+			err = nil
 			for i := range ids {
 				if e := r.hub.Send(ctx, &hubABI, r.hub.Addr, "signWithdrawals", ids[i:i+1], sigs[i:i+1]); e == nil || isRevert(e, "AlreadyDone") {
 					r.mark(keys[i])
 				} else {
 					r.fail(keys[i], 10*time.Second)
+					err = e
 				}
 			}
 		} else if isRevert(err, "AlreadyDone") {

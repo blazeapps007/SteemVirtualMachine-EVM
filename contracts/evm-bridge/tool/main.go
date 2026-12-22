@@ -27,6 +27,7 @@ import (
 	"math/big"
 	"os"
 	"path/filepath"
+	"strconv"
 	"strings"
 	"time"
 
@@ -106,7 +107,7 @@ func main() {
 
 func run(args []string) error {
 	if len(args) < 2 {
-		return errors.New("usage: bridgetool <keys|deploy|minter|out|back|gas|stake|attack|drill|show> <dir> …")
+		return errors.New("usage: bridgetool <keys|deploy|minter|out|back|gas|stake|again|attack|drill|show> <dir> …")
 	}
 	sdk.GetConfig().SetBech32PrefixForAccount("steem", "steempub")
 	cmd, dir, args := args[0], args[1], args[2:]
@@ -115,7 +116,7 @@ func run(args []string) error {
 		return err
 	}
 	t := &tool{dir: dir, cfg: c}
-	need := map[string]int{"out": 3, "back": 2, "gas": 2, "stake": 2}[cmd]
+	need := map[string]int{"out": 3, "back": 2, "gas": 2, "stake": 2, "again": 1}[cmd]
 	if len(args) < need {
 		return fmt.Errorf("%s needs %d more argument(s)", cmd, need)
 	}
@@ -138,6 +139,8 @@ func run(args []string) error {
 		return t.gas(args[0], args[1], len(args) > 2)
 	case "stake":
 		return t.stake(args[0], args[1])
+	case "again":
+		return t.again(args[0])
 	case "attack":
 		return t.attack()
 	case "drill":
@@ -725,6 +728,82 @@ func (t *tool) show() error {
 		fmt.Printf("%s %s  remote gas %s, bridge key %s STEEM\n", v.Name, v.Address, b(t.remote, v.Address), b(t.local, crypto.PubkeyToAddress(key(v.Bridge).PublicKey)))
 	}
 	return nil
+}
+
+// again sends a finished delivery a second time, from a listed relayer with
+// the real signatures. The contract must refuse it. The gas is fixed so that
+// the refused transaction lands on the chain.
+func (t *tool) again(arg string) error {
+	id, err := strconv.ParseUint(arg, 10, 64)
+	if err != nil {
+		return err
+	}
+	h, err := t.hub(key(t.keys.Validators[0].Bridge))
+	if err != nil {
+		return err
+	}
+	v, err := h.View(ctx)
+	if err != nil {
+		return err
+	}
+	w, err := h.Withdrawal(ctx, id)
+	if err != nil {
+		return err
+	}
+	n := new(big.Int).SetUint64(id)
+	who, all, _, err := h.Signatures(ctx, evmbridge.Digest(v.Domain, evmbridge.HashDeliver(n, w.Asset, w.To, w.Amount)))
+	if err != nil {
+		return err
+	}
+	var sigs []evmbridge.Sig
+	for i, signer := range v.Active.Signers {
+		for j := range who {
+			if who[j] == signer {
+				all[j].Index = uint16(i) //nolint:gosec // small
+				sigs = append(sigs, all[j])
+			}
+		}
+	}
+	data, err := evmbridge.MinterABI().Pack("deliver", n, w.Asset, w.To, w.Amount,
+		evmbridge.ValidatorSet{Nonce: v.Active.Nonce, Signers: v.Active.Signers, Weights: v.Active.Weights}, sigs)
+	if err != nil {
+		return err
+	}
+	k := key(t.keys.Validators[0].Operator)
+	from := crypto.PubkeyToAddress(k.PublicKey)
+	_, err = t.remote.c.CallContract(ctx, ethereum.CallMsg{From: from, To: &t.dep.Minter, Data: data}, nil)
+	if err == nil {
+		return fmt.Errorf("transfer %d would be ACCEPTED again", id)
+	}
+	fmt.Printf("%d signatures, answer: %s\n", len(sigs), evmbridge.ErrorName(err))
+	price, err := t.remote.c.SuggestGasPrice(ctx)
+	if err != nil {
+		return err
+	}
+	nonce, err := t.remote.c.PendingNonceAt(ctx, from)
+	if err != nil {
+		return err
+	}
+	tx, err := types.SignNewTx(k, types.LatestSignerForChainID(t.remote.id), &types.LegacyTx{
+		Nonce: nonce, GasPrice: price.Mul(price, big.NewInt(2)), Gas: 300_000, To: &t.dep.Minter, Data: data,
+	})
+	if err != nil {
+		return err
+	}
+	if err := t.remote.c.SendTransaction(ctx, tx); err != nil {
+		return err
+	}
+	for i := 0; i < 90; i++ {
+		if r, err := t.remote.c.TransactionReceipt(ctx, tx.Hash()); err == nil {
+			if r.Status == 1 {
+				return fmt.Errorf("transfer %d was ACCEPTED again: %s", id, tx.Hash())
+			}
+			fmt.Printf("refused on chain: %s, gas %d\n", tx.Hash(), r.GasUsed)
+			return nil
+		}
+		time.Sleep(time.Second)
+	}
+	return fmt.Errorf("transaction %s not mined", tx.Hash())
 }
 
 // drill plays a thief who has the bridge keys of four validators (over 7500
