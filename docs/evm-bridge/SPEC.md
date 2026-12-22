@@ -146,7 +146,7 @@ a little BNB.
   minimum balance (0.005 BNB); at 7500 a listed relayer carries it to BNB. If none does within 10 minutes, or the list is empty, the new
   relayer carries its own.
 - **Turns:** for each item, the listed relayers that accept its fee and hold enough BNB are ordered by
-  `keccak256(item, address)`. Each turn lasts 20 seconds (60 on Sepolia) and turns repeat, so only one relayer may send at any moment.
+  `keccak256(item, address)`. Each turn lasts 20 seconds (60 on Sepolia) and turns repeat, so only one relayer may send at any moment. A pause has no turns: every relayer sends it at once.
 - **Stand-down:** before sending, the relayer asks two providers. A delivery in any block, final or not, stops everyone else. If that
   block is dropped, the same relayer goes first again.
 - **Safety:** it simulates every transaction, raises the gas price on the same nonce when it isn't mined, and stops at

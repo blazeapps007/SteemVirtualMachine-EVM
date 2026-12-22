@@ -371,6 +371,7 @@ contract SvmBridgeHub is ReentrancyGuard {
     /// @notice Confirms returns seen on BNB. At 7500 weight a return is final and can be paid. Nothing is
     /// paid here, so one bad recipient can't block the others.
     function confirmReturns(ReturnFact[] calldata facts) external live {
+        if (!_isMember(msg.sender)) revert NotValidator();
         for (uint256 i; i < facts.length; ++i) {
             ReturnFact calldata f = facts[i];
             if (!knownMinter[f.minter] || f.asset >= BridgeTypes.ASSETS || f.number == 0 || f.amount == 0) {
@@ -387,6 +388,7 @@ contract SvmBridgeHub is ReentrancyGuard {
 
     /// @notice Confirms deliveries seen on BNB and credits each relay fee.
     function confirmDeliveries(CarriedFact[] calldata facts) external live {
+        if (!_isMember(msg.sender)) revert NotValidator();
         for (uint256 i; i < facts.length; ++i) {
             CarriedFact calldata f = facts[i];
             Withdrawal storage w = _withdrawals[f.number];
@@ -403,6 +405,7 @@ contract SvmBridgeHub is ReentrancyGuard {
     /// @notice Confirms actions carried to BNB: pays the carrier's reward and updates the relayer list or,
     /// for a finished migration, the minter address.
     function confirmActions(CarriedFact[] calldata facts) external live {
+        if (!_isMember(msg.sender)) revert NotValidator();
         for (uint256 i; i < facts.length; ++i) {
             CarriedFact calldata f = facts[i];
             Action storage a = _action(f.number);

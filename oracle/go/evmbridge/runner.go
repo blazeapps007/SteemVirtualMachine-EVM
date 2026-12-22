@@ -669,7 +669,11 @@ func (r *Runner) confirmSet(ctx context.Context) error {
 	if !r.todo(key) {
 		return nil
 	}
-	return r.report(key, r.hub.Send(ctx, &hubABI, r.hub.Addr, "confirmSetUpdate", [32]byte(s.SetHash), s.SetCarrier),
+	err := r.hub.Send(ctx, &hubABI, r.hub.Addr, "confirmSetUpdate", [32]byte(s.SetHash), s.SetCarrier)
+	if isRevert(err, "Unknown") { // the others completed it a moment ago
+		return nil
+	}
+	return r.report(key, err,
 		"bridge: confirmed the new validator set on BNB", "nonce", s.SetNonce)
 }
 

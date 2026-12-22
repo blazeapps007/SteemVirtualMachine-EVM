@@ -360,6 +360,7 @@ type job struct {
 	since  time.Time
 	fee    *big.Int // nil: open to every relayer
 	self   bool     // carrying its own approval
+	urgent bool     // a pause: every relayer sends it at once, a wasted fee is worth it
 	waits  bool     // an unpause: BNB refuses less than 90% until its wait is over
 	needed func(ctx context.Context, c *ethclient.Client) (bool, common.Address, error)
 	pack   func() ([]byte, error)
@@ -396,7 +397,11 @@ func (l *relayLoop) carry(me RelayerInfo, s relayView, alarmed bool) error {
 				l.logEvery("budget", time.Hour, "bridge relayer stopped for today", err)
 				return nil
 			}
-			l.postpone(j.key, 15*time.Second)
+			if j.urgent {
+				l.wait[j.key] = backoff{until: time.Now().Add(3 * time.Second)}
+			} else {
+				l.postpone(j.key, 15*time.Second)
+			}
 			errs = append(errs, fmt.Errorf("%s: %w", j.what, err))
 		}
 	}
@@ -562,7 +567,8 @@ func (l *relayLoop) actionJob(n uint64, a Action, self bool) job {
 		since = since.Add(selfCarryAfter)
 	}
 	return job{
-		key: fmt.Sprintf("action %s %d", l.v.Minter, n), since: since, self: self, waits: a.Kind == KindUnpause,
+		key: fmt.Sprintf("action %s %d", l.v.Minter, n), since: since, self: self,
+		urgent: a.Kind == KindPause, waits: a.Kind == KindUnpause,
 		what: fmt.Sprintf("action %d (%s)", n, KindName(a.Kind)),
 		needed: func(ctx context.Context, c *ethclient.Client) (bool, common.Address, error) {
 			out, err := read(ctx, c, &minterABI, l.v.Minter, nil, "carried", bigU(n))
@@ -711,6 +717,8 @@ func (l *relayLoop) tryJob(me RelayerInfo, j job) error {
 	left := l.cfg.Turn
 	if it.seen != (common.Address{}) {
 		// Already on BNB: only watch that its block isn't dropped, until SteemVM knows.
+	} else if j.urgent {
+		// No turns.
 	} else if !j.self {
 		var who common.Address
 		who, left = turn(rankFirst(l.eligible(j.fee), j.key, it.first), it.start, time.Now(), l.cfg.Turn)
@@ -769,6 +777,9 @@ func (l *relayLoop) tryJob(me RelayerInfo, j job) error {
 		it.seen = l.operator
 		delete(l.wait, j.key)
 		l.log.Info("bridge relayer: carried "+j.what, "chain", l.hub.RemoteChainID)
+	}
+	if j.urgent && isRevert(err, "StaleNonce") {
+		return nil // another relayer's pause was first
 	}
 	if j.waits && isRevert(err, "NotEnoughWeight") { // refused by the simulation, so it cost nothing
 		l.wait[j.key] = backoff{until: time.Now().Add(time.Minute)}

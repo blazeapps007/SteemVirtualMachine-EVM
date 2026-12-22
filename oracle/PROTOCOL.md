@@ -592,7 +592,7 @@ language must do exactly the same way:
 - **BNB records:** two different providers, finalized blocks, two requests each (finalized height first, then `snapshot`).
   On a contradiction ask a third and take the majority.
 - **Turns:** sort addresses by `keccak256(utf8(item) ‖ address)`. The turn number is `floor((now − start) / length) mod count`, and
-  only that relayer may send. `length` is 20 s (60 s on Sepolia). `address` is the relayer's operator address. In item names the
+  only that relayer may send. `length` is 20 s (60 s on Sepolia). A pause has no turns: every relayer sends it at once. `address` is the relayer's operator address. In item names the
   contract address is the EIP-55 string:
 
   | Item | Name | Start |

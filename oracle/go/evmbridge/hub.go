@@ -290,6 +290,10 @@ func (h *Hub) sendOnce(ctx context.Context, to common.Address, method string, da
 	for time.Now().Before(deadline) {
 		if r, err := h.c.TransactionReceipt(ctx, tx.Hash()); err == nil {
 			if r.Status != types.ReceiptStatusSuccessful {
+				// Somebody else was faster, most likely. The same call now says why.
+				if _, err := h.c.EstimateGas(ctx, ethereum.CallMsg{From: h.Self, To: &to, Data: data}); err != nil {
+					return fmt.Errorf("%s: transaction %s failed: %w", method, tx.Hash(), explain(err))
+				}
 				return fmt.Errorf("%s: transaction %s failed", method, tx.Hash())
 			}
 			return nil
