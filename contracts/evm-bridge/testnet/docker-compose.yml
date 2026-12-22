@@ -1,0 +1,51 @@
+# The bridge testnet: five SteemVM nodes on a copy of mainnet state and five bridge oracles.
+# Started by testnet.sh. Own project, volumes and network; no mainnet peers, no Steem keys.
+name: svm-bridge-testnet
+
+x-node: &node
+  image: steemblazer/steemvmd:v0.0.9 # only for its libraries; the binary is the testnet build in /bin-testnet
+  entrypoint: ["/bin-testnet/steemvmd", "start", "--home", "/root/.steemvm"]
+  restart: unless-stopped
+  logging: &logs { driver: json-file, options: { max-size: 20m, max-file: "1" } }
+
+x-oracle: &oracle
+  image: steemblazer/steemvmd:v0.0.9
+  entrypoint: ["/bin-testnet/steem-oracle-go", "bridge", "run"]
+  restart: unless-stopped
+  logging: *logs
+
+services:
+  node1:
+    <<: *node
+    ports: ["127.0.0.1:28545:8545", "127.0.0.1:28657:26657"]
+    volumes: ["bin:/bin-testnet:ro", "node1:/root/.steemvm"]
+  node2: { <<: *node, volumes: ["bin:/bin-testnet:ro", "node2:/root/.steemvm"] }
+  node3: { <<: *node, volumes: ["bin:/bin-testnet:ro", "node3:/root/.steemvm"] }
+  node4: { <<: *node, volumes: ["bin:/bin-testnet:ro", "node4:/root/.steemvm"] }
+  node5: { <<: *node, volumes: ["bin:/bin-testnet:ro", "node5:/root/.steemvm"] }
+
+  # A local stand-in for the other chain, under two names so it counts as two providers.
+  anvil:
+    image: ghcr.io/foundry-rs/foundry@sha256:043752653d5be351c71709091b3db97c4421c907eb40ea294195e7f532aadf46
+    entrypoint: ["anvil", "--host", "0.0.0.0", "--chain-id", "31337", "--block-time", "2", "--slots-in-an-epoch", "4", "--state", "/state/anvil.json"]
+    user: root
+    networks: { default: { aliases: [anvil-a, anvil-b] } }
+    ports: ["127.0.0.1:28546:8545"]
+    volumes: ["anvil:/state"]
+    logging: *logs
+    profiles: [local]
+
+  oracle1: { <<: *oracle, env_file: ["${KEYS}/oracle1.env", "${RUN}/oracle.env", "${RUN}/oracle1.extra.env"], volumes: ["bin:/bin-testnet:ro", "${RUN}/state1:/oracle-data"], profiles: [oracles] }
+  oracle2: { <<: *oracle, env_file: ["${KEYS}/oracle2.env", "${RUN}/oracle.env", "${RUN}/oracle2.extra.env"], volumes: ["bin:/bin-testnet:ro", "${RUN}/state2:/oracle-data"], profiles: [oracles] }
+  oracle3: { <<: *oracle, env_file: ["${KEYS}/oracle3.env", "${RUN}/oracle.env", "${RUN}/oracle3.extra.env"], volumes: ["bin:/bin-testnet:ro", "${RUN}/state3:/oracle-data"], profiles: [oracles] }
+  oracle4: { <<: *oracle, env_file: ["${KEYS}/oracle4.env", "${RUN}/oracle.env", "${RUN}/oracle4.extra.env"], volumes: ["bin:/bin-testnet:ro", "${RUN}/state4:/oracle-data"], profiles: [oracles] }
+  oracle5: { <<: *oracle, env_file: ["${KEYS}/oracle5.env", "${RUN}/oracle.env", "${RUN}/oracle5.extra.env"], volumes: ["bin:/bin-testnet:ro", "${RUN}/state5:/oracle-data"], profiles: [oracles] }
+
+volumes:
+  bin: { name: svm-bridge-testnet-bin, external: true }
+  node1:
+  node2:
+  node3:
+  node4:
+  node5:
+  anvil:

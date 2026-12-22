@@ -80,6 +80,7 @@ type relayLoop struct {
 	items     map[string]*relayItem
 	wait      map[string]backoff
 	unbonded  map[common.Address]time.Time
+	queue     map[string]queueEntry
 	setSince  time.Time // when a set update was first needed
 	claimedAt time.Time
 
@@ -98,7 +99,7 @@ type relayItem struct {
 func (r *Runner) runRelayer(ctx context.Context) {
 	l := &relayLoop{
 		Runner: r, ctx: ctx, items: map[string]*relayItem{}, wait: map[string]backoff{},
-		unbonded: map[common.Address]time.Time{},
+		unbonded: map[common.Address]time.Time{}, queue: map[string]queueEntry{},
 	}
 	for sleep(ctx, relayInterval) {
 		if err := l.pass(); err != nil && ctx.Err() == nil {
@@ -206,8 +207,8 @@ func (l *relayLoop) postpone(key string, first time.Duration) {
 // myTurn is for jobs on SteemVM any member may do: one after the other, so they
 // don't all pay for the same thing.
 func (l *relayLoop) myTurn(key string, since time.Time) bool {
-	i := indexOf(rank(l.v.Active.Signers, key), l.hub.Self)
-	return time.Since(since) >= l.cfg.Turn*time.Duration(i)
+	who, left := turn(rank(l.v.Active.Signers, key), since, time.Now(), l.cfg.Turn)
+	return who == l.hub.Self && left > l.cfg.Turn/3
 }
 
 func (l *relayLoop) dropUnbonded() error {
@@ -282,6 +283,10 @@ func (l *relayLoop) startSetUpdate() error {
 
 // applyVotes puts passed votes into effect on SteemVM.
 func (l *relayLoop) applyVotes(actions map[uint64]Action) error {
+	pausedAt, err := hubRead[uint64](l.ctx, l.hub, "pausedAt")
+	if err != nil {
+		return err
+	}
 	var errs []error
 	for _, n := range sortedKeys(actions) {
 		a := actions[n]
@@ -298,8 +303,10 @@ func (l *relayLoop) applyVotes(actions map[uint64]Action) error {
 			if err != nil {
 				return err
 			}
-			if raise && !a.Carried {
-				continue // BNB first, so nothing is locked for a transfer BNB would refuse
+			if raise && (!a.Carried || pausedAt >= a.PassedAt) {
+				// BNB first, so nothing is locked for a transfer BNB would refuse. And a
+				// pause cancels the raises before it.
+				continue
 			}
 		}
 		err := l.hubTx(key, "applyVote", fmt.Sprintf("bridge: applied vote %d (%s) on SteemVM", n, KindName(a.Kind)), bigU(n))
@@ -410,8 +417,16 @@ func (l *relayLoop) jobs(me RelayerInfo, s relayView, alarmed bool) ([]job, erro
 		return append(pauses, others...), nil
 	}
 	for _, n := range sortedKeys(s.actions) {
-		if a := s.actions[n]; a.PassedAt != 0 && (a.Kind == KindSetCap || a.Kind == KindSetDailyLimit || a.Kind == KindMigrate) {
-			others = append(others, l.applyJob(n, a))
+		a := s.actions[n]
+		if a.PassedAt == 0 || (a.Kind != KindSetCap && a.Kind != KindSetDailyLimit && a.Kind != KindMigrate) {
+			continue
+		}
+		ready, err := l.readyAt(n)
+		if err != nil {
+			return nil, err
+		}
+		if !ready.IsZero() && time.Now().After(ready) {
+			others = append(others, l.applyJob(n, a, ready))
 		}
 	}
 	if l.v.Pending.Nonce == l.v.Active.Nonce+1 && !l.v.Paused {
@@ -565,17 +580,55 @@ func (l *relayLoop) actionJob(n uint64, a Action, self bool) job {
 	}
 }
 
+// queueEntry is when a raise or migration waiting on BNB may be finished; zero if
+// nothing waits.
+type queueEntry struct {
+	ready, readAt time.Time
+}
+
+// readyAt reads that from two providers. It hardly ever changes, so it's cached.
+func (l *relayLoop) readyAt(n uint64) (time.Time, error) {
+	key := fmt.Sprintf("%s %d", l.v.Minter, n)
+	e, ok := l.queue[key]
+	if ok && (time.Since(e.readAt) < time.Minute || (!e.ready.IsZero() && time.Now().Before(e.ready))) {
+		return e.ready, nil
+	}
+	got, _, err := onTwo(l.ctx, l.remote, func(ctx context.Context, c *ethclient.Client) (uint64, error) {
+		out, err := read(ctx, c, &minterABI, l.v.Minter, nil, "queued", bigU(n))
+		if err != nil {
+			return 0, err
+		}
+		paused, err := read1[uint64](ctx, c, &minterABI, l.v.Minter, nil, "pausedAt")
+		if err != nil {
+			return 0, err
+		}
+		if out[0].(uint8) != KindMigrate && paused >= out[2].(uint64) {
+			return 0, nil // a pause cancelled it
+		}
+		return out[3].(uint64), nil
+	})
+	if err != nil {
+		return time.Time{}, err
+	}
+	e = queueEntry{readAt: time.Now()}
+	if min(got[0], got[1]) != 0 {
+		e.ready = unix(max(got[0], got[1])).Add(5 * time.Second)
+	}
+	l.queue[key] = e
+	return e.ready, nil
+}
+
 // applyJob finishes a raise or migration once its wait on BNB is over.
-func (l *relayLoop) applyJob(n uint64, a Action) job {
+func (l *relayLoop) applyJob(n uint64, a Action, ready time.Time) job {
 	return job{
-		key: fmt.Sprintf("apply %s %d", l.v.Minter, n), since: unix(a.PassedAt), what: fmt.Sprintf("the end of the wait for action %d (%s)", n, KindName(a.Kind)),
+		key: fmt.Sprintf("apply %s %d", l.v.Minter, n), since: ready,
+		what: fmt.Sprintf("action %d (%s) after its wait", n, KindName(a.Kind)),
 		needed: func(ctx context.Context, c *ethclient.Client) (bool, common.Address, error) {
 			out, err := read(ctx, c, &minterABI, l.v.Minter, nil, "queued", bigU(n))
 			if err != nil {
 				return false, common.Address{}, err
 			}
-			ready := out[3].(uint64)
-			return ready != 0 && time.Now().After(unix(ready).Add(5*time.Second)), common.Address{}, nil
+			return out[3].(uint64) != 0, common.Address{}, nil
 		},
 		pack: func() ([]byte, error) { return minterABI.Pack("applySetting", bigU(n)) },
 	}

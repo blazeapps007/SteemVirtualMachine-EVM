@@ -95,7 +95,7 @@ func Command(ctx context.Context, cfg Config, args []string, out io.Writer) erro
 			return err
 		}
 		fmt.Fprintf(out, "voting for action %d: %s\n", n, describe(ctx, h, a))
-		return SignAction(ctx, h, cfg.BridgeKey, v.Domain, n, a.Kind, a.Target, a.Value)
+		return already(SignAction(ctx, h, cfg.BridgeKey, v.Domain, n, a.Kind, a.Target, a.Value))
 	}
 	kind, target, value, err := proposal(ctx, h, cmd, args)
 	if err != nil {
@@ -207,7 +207,14 @@ func vote(ctx context.Context, cfg Config, h *Hub, v *View, kind uint8, target c
 			break
 		}
 	}
-	return n, SignAction(ctx, h, cfg.BridgeKey, v.Domain, n, kind, target, value)
+	return n, already(SignAction(ctx, h, cfg.BridgeKey, v.Domain, n, kind, target, value))
+}
+
+func already(err error) error {
+	if isRevert(err, "AlreadyDone") {
+		return errors.New("this validator has already voted for it")
+	}
+	return err
 }
 
 // RPCID is an RPC address's id on the hub.

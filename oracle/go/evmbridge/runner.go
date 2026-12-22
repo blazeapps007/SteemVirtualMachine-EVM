@@ -426,11 +426,19 @@ func finished(a Action) bool {
 	if a.PassedAt == 0 {
 		return time.Since(unix(a.CreatedAt)) > actionLifetime
 	}
-	if !remoteKind(a.Kind) {
-		return a.Applied
+	age := time.Since(unix(a.PassedAt))
+	if age > 30*24*time.Hour { // e.g. replaced by a newer one and never carried
+		return true
 	}
-	// Superseded actions are never carried; stop following them after a month.
-	return a.Carried || time.Since(unix(a.PassedAt)) > 30*24*time.Hour
+	switch a.Kind {
+	case KindPause, KindAddRelayer, KindRemoveRelayer, KindMigrate:
+		return a.Carried
+	case KindUnpause, KindSetMinAmount:
+		return a.Carried && a.Applied
+	case KindSetCap, KindSetDailyLimit: // a raise still has to be finished on BNB after its wait
+		return a.Carried && a.Applied && age > 8*24*time.Hour
+	}
+	return a.Applied
 }
 
 func unix(t uint64) time.Time { return time.Unix(int64(t), 0) } //nolint:gosec // block times fit
@@ -545,8 +553,8 @@ func (r *Runner) readBNB(ctx context.Context) error {
 		if prev := a.States[0].Previous; prev != (common.Address{}) && prev == a.States[1].Previous {
 			r.trackFor(prev)
 		}
-		if current {
-			if err := r.checkHealth(ctx, t, a); err != nil {
+		if current && r.store.alarm() == "" {
+			if err := r.checkHealth(ctx, a); err != nil {
 				errs = append(errs, err)
 			}
 			if r.store.alarm() != "" {
@@ -568,7 +576,7 @@ func (r *Runner) readBNB(ctx context.Context) error {
 // checkHealth compares both chains. More tokens on BNB than are locked, or a
 // delivery nobody asked for, means someone else signs with our keys or a
 // contract is broken: stop signing at once and vote to pause.
-func (r *Runner) checkHealth(ctx context.Context, t *track, a *agreed) error {
+func (r *Runner) checkHealth(ctx context.Context, a *agreed) error {
 	for _, d := range a.Recent {
 		id := d.Id.Uint64()
 		var w Withdrawal
@@ -610,7 +618,6 @@ func (r *Runner) checkHealth(ctx context.Context, t *track, a *agreed) error {
 	if r.suspect++; r.suspect < 3 {
 		return nil
 	}
-	_ = t
 	return r.alarm(trouble)
 }
 

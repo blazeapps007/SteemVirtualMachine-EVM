@@ -291,3 +291,17 @@ func revertName(err error) (string, []byte) {
 	}
 	return "", nil
 }
+
+// HubABI, MinterABI and TokenABI are for tools that call the contracts.
+func HubABI() abi.ABI    { return hubABI }
+func MinterABI() abi.ABI { return minterABI }
+func TokenABI() abi.ABI  { return tokenABI }
+
+// ErrorName is the contract's own error behind a failed call, if there is one.
+func ErrorName(err error) string {
+	if err == nil {
+		return ""
+	}
+	name, _ := revertName(err)
+	return name
+}

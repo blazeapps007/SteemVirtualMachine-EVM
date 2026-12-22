@@ -1,0 +1,23 @@
+{
+  "local_rpc": "http://node1:8545",
+  "remote_rpc": "http://anvil-a:8545",
+  "remote_chain_id": 31337,
+  "contracts": "/out",
+  "caps": ["25000", "100"],
+  "daily_limits": ["5000", "50"],
+  "min_amounts": ["1", "0.1"],
+  "raise_delay": 120,
+  "unpause_delay": 120,
+  "migrate_delay": 180,
+  "set_interval": 120,
+  "jail_grace_blocks": 14400,
+  "relayer_min_balance": "0.005",
+  "relay_reward": "1",
+  "rewards": "100",
+  "rpcs": [
+    {"provider": "one", "url": "https://one.example"},
+    {"provider": "two", "url": "https://two.example"},
+    {"provider": "three", "url": "https://three.example"}
+  ],
+  "stakes": ["24000", "23000", "21000", "18000", "14000"]
+}

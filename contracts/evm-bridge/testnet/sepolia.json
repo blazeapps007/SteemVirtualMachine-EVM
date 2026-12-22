@@ -1,0 +1,22 @@
+{
+  "local_rpc": "http://node1:8545",
+  "remote_rpc": "https://ethereum-sepolia-rpc.publicnode.com",
+  "remote_chain_id": 11155111,
+  "contracts": "/out",
+  "caps": ["25000", "100"],
+  "daily_limits": ["5000", "50"],
+  "min_amounts": ["1", "0.1"],
+  "raise_delay": 300,
+  "unpause_delay": 300,
+  "migrate_delay": 600,
+  "set_interval": 600,
+  "jail_grace_blocks": 14400,
+  "relayer_min_balance": "0.005",
+  "relay_reward": "1",
+  "rewards": "100",
+  "rpcs": [
+    {"provider": "publicnode", "url": "https://ethereum-sepolia-rpc.publicnode.com"},
+    {"provider": "tenderly", "url": "https://sepolia.gateway.tenderly.co"},
+    {"provider": "drpc", "url": "https://sepolia.drpc.org"}
+  ]
+}

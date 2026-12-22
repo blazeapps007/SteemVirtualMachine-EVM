@@ -6,6 +6,7 @@ import (
 	"errors"
 	"fmt"
 	"math/big"
+	"strings"
 	"sync"
 	"time"
 
@@ -240,10 +241,33 @@ func (h *Hub) Send(ctx context.Context, a *abi.ABI, to common.Address, method st
 	}
 	h.sendMu.Lock()
 	defer h.sendMu.Unlock()
+	for try := 0; ; try++ {
+		err := h.sendOnce(ctx, to, method, data)
+		if err == nil || try == 5 || !nonceClash(err) || !sleep(ctx, 4*time.Second) {
+			return err
+		}
+	}
+}
+
+// nonceClash reports that another program used the bridge key at the same moment:
+// an operator command while the oracle runs.
+func nonceClash(err error) bool {
+	for _, s := range []string{"replacement transaction underpriced", "nonce too low", "invalid nonce", "invalid sequence", "already known"} {
+		if strings.Contains(err.Error(), s) {
+			return true
+		}
+	}
+	return false
+}
+
+func (h *Hub) sendOnce(ctx context.Context, to common.Address, method string, data []byte) error {
 	gas, err := h.c.EstimateGas(ctx, ethereum.CallMsg{From: h.Self, To: &to, Data: data})
 	if err != nil {
 		return fmt.Errorf("%s: %w", method, explain(err))
 	}
+	// The vote that reaches 7500 does more work than the ones before it, and it may
+	// turn out to be ours after the estimate.
+	gas += gas/2 + 250_000
 	price, err := h.c.SuggestGasPrice(ctx)
 	if err != nil {
 		return err
@@ -254,7 +278,7 @@ func (h *Hub) Send(ctx context.Context, a *abi.ABI, to common.Address, method st
 		return err
 	}
 	tx, err := types.SignNewTx(h.key, types.LatestSignerForChainID(h.chainID), &types.LegacyTx{
-		Nonce: nonce, GasPrice: price, Gas: gas + gas/3, To: &to, Data: data,
+		Nonce: nonce, GasPrice: price, Gas: gas, To: &to, Data: data,
 	})
 	if err != nil {
 		return err

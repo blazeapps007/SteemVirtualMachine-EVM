@@ -4,3 +4,5 @@ cache/
 broadcast/
 testnet/state/
 *.env
+!testnet/local.env
+!testnet/sepolia.env
