@@ -71,6 +71,14 @@ const keyName = "oracle"
 func main() {
 	logger := log.NewLogger(os.Stdout).With("module", "steem-oracle")
 
+	if len(os.Args) > 1 && os.Args[1] == "bridge" {
+		if err := bridgeCommand(logger, os.Args[2:]); err != nil {
+			fmt.Fprintln(os.Stderr, "error:", err)
+			os.Exit(1)
+		}
+		return
+	}
+
 	if err := run(logger); err != nil {
 		logger.Error("oracle exited", "err", err)
 		os.Exit(1)
@@ -205,6 +213,11 @@ func run(logger log.Logger) error {
 	// The svm.bank multisig signer (opt-in) runs beside the relayer in its own
 	// goroutine; see multisig.go.
 	if err := startMultisig(ctx, logger, clientCtx, addr, nodeRPC, steemRPC, stateDir); err != nil {
+		return err
+	}
+
+	// The bridge to BNB Chain (opt-in), likewise; see evmbridge.go.
+	if err := startBridge(ctx, logger, stateDir); err != nil {
 		return err
 	}
 

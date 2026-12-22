@@ -3,6 +3,7 @@ pragma solidity ^0.8.28;
 
 import "./Base.t.sol";
 import {Apportion} from "../src/lib/Apportion.sol";
+import {BridgeTypes} from "../src/lib/BridgeTypes.sol";
 
 contract SetsTest is BaseTest {
     function start_(address by) internal returns (bytes32) {
@@ -452,5 +453,50 @@ contract SetsTest is BaseTest {
                 assertEq(w[j], wantW[j]);
             }
         }
+    }
+
+    /// @dev The same digests in Go, Python, JS and here.
+    function test_digestVectors() public view {
+        string memory json = vm.readFile("../../oracle/evmbridge/vectors.json");
+        uint256 id = vm.parseJsonUint(json, ".digests.id");
+        uint256 amount = vm.parseJsonUint(json, ".digests.amount");
+        uint256 nonce = vm.parseJsonUint(json, ".digests.nonce");
+        address to = vm.parseJsonAddress(json, ".digests.to");
+        address signer = vm.parseJsonAddress(json, ".digests.signer");
+        bytes32 dom = BridgeTypes.minterDomain(
+            vm.parseJsonUint(json, ".digests.remoteChainId"), vm.parseJsonAddress(json, ".digests.minter")
+        );
+        bytes32 d = BridgeTypes.digest(
+            dom, BridgeTypes.hashDeliver(id, uint8(vm.parseJsonUint(json, ".digests.asset")), to, amount)
+        );
+        assertEq(d, vm.parseJsonBytes32(json, ".digests.deliverDigest"));
+        assertEq(
+            BridgeTypes.recover(
+                d,
+                uint8(vm.parseJsonUint(json, ".digests.sigV")),
+                vm.parseJsonBytes32(json, ".digests.sigR"),
+                vm.parseJsonBytes32(json, ".digests.sigS")
+            ),
+            signer
+        );
+        assertEq(
+            BridgeTypes.digest(
+                dom,
+                BridgeTypes.hashAction(nonce, uint8(vm.parseJsonUint(json, ".digests.kind")), address(1), amount)
+            ),
+            vm.parseJsonBytes32(json, ".digests.actionDigest")
+        );
+        uint256[] memory w = vm.parseJsonUintArray(json, ".digests.setWeights");
+        BridgeTypes.ValidatorSet memory set;
+        set.nonce = uint64(nonce);
+        set.signers = vm.parseJsonAddressArray(json, ".digests.setSigners");
+        set.weights = new uint16[](w.length);
+        for (uint256 i; i < w.length; ++i) {
+            set.weights[i] = uint16(w[i]);
+        }
+        assertEq(BridgeTypes.setHash(set), vm.parseJsonBytes32(json, ".digests.setHash"));
+        assertEq(
+            BridgeTypes.digest(dom, BridgeTypes.hashSetStruct(set)), vm.parseJsonBytes32(json, ".digests.setDigest")
+        );
     }
 }

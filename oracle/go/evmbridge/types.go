@@ -1,0 +1,293 @@
+// Package evmbridge is the oracle's side of the SteemVM ↔ BNB Chain bridge
+// (docs/evm-bridge/SPEC.md). It signs withdrawals and set updates, confirms
+// what happened on BNB, pays returns out, and, when switched on, relays signed
+// messages to BNB.
+//
+// It runs in its own goroutine with its own key and its own connection, so it
+// can't delay or block price votes, Steem attestations or the svm.bank signer.
+package evmbridge
+
+import (
+	"bytes"
+	"context"
+	"fmt"
+	"math/big"
+	"strings"
+
+	"github.com/ethereum/go-ethereum"
+	"github.com/ethereum/go-ethereum/accounts/abi"
+	"github.com/ethereum/go-ethereum/common"
+
+	shared "steemvm/oracle/evmbridge"
+)
+
+// Protocol constants; they mirror contracts/evm-bridge/src/lib/BridgeTypes.sol.
+const (
+	TotalWeight        = 10000
+	Threshold          = 7500
+	PauseThreshold     = 6700
+	FastUnpauseWeight  = 9000
+	WeightTolerance    = 50
+	AssetSTEEM         = uint8(0)
+	AssetSBD           = uint8(1)
+	assetCount         = 2
+	KindPause          = uint8(1)
+	KindUnpause        = uint8(2)
+	KindSetCap         = uint8(3)
+	KindSetDailyLimit  = uint8(4)
+	KindSetMinAmount   = uint8(5)
+	KindAddRelayer     = uint8(6)
+	KindRemoveRelayer  = uint8(7)
+	KindMigrate        = uint8(8)
+	KindRelayerBalance = uint8(20)
+	KindRelayReward    = uint8(21)
+	KindAddRPC         = uint8(22)
+	KindRemoveRPC      = uint8(23)
+)
+
+// Relayer states on the hub.
+const (
+	relayerNone uint8 = iota
+	relayerPending
+	relayerListed
+	relayerLeaving
+)
+
+var kindNames = map[uint8]string{
+	KindPause: "pause", KindUnpause: "unpause", KindSetCap: "set-cap", KindSetDailyLimit: "set-daily-limit",
+	KindSetMinAmount: "set-min-amount", KindAddRelayer: "add-relayer", KindRemoveRelayer: "remove-relayer",
+	KindMigrate: "migrate", KindRelayerBalance: "set-relayer-min-balance", KindRelayReward: "set-relay-reward",
+	KindAddRPC: "add-rpc", KindRemoveRPC: "remove-rpc",
+}
+
+// KindName is the readable name of an action kind.
+func KindName(k uint8) string {
+	if n, ok := kindNames[k]; ok {
+		return n
+	}
+	return fmt.Sprintf("kind-%d", k)
+}
+
+// remoteKind reports whether an action has to be carried to BNB.
+func remoteKind(k uint8) bool { return k >= KindPause && k <= KindMigrate }
+
+func assetName(a uint8) string {
+	if a == AssetSTEEM {
+		return "STEEM"
+	}
+	return "SBD"
+}
+
+// The structs below have the exact field order of the contracts' tuples, which
+// the ABI decoder needs.
+
+type Sig struct {
+	Index uint16
+	V     uint8
+	R     [32]byte
+	S     [32]byte
+}
+
+type ValidatorSet struct {
+	Nonce   uint64
+	Signers []common.Address
+	Weights []uint16
+}
+
+type SetData struct {
+	Nonce     uint64
+	Height    uint64
+	CreatedAt uint64
+	Signers   []common.Address
+	Weights   []uint16
+	Operators []common.Address
+}
+
+func (s SetData) set() ValidatorSet {
+	return ValidatorSet{Nonce: s.Nonce, Signers: s.Signers, Weights: s.Weights}
+}
+
+func (s SetData) weightOf(signer common.Address) uint16 {
+	for i, a := range s.Signers {
+		if a == signer {
+			return s.Weights[i]
+		}
+	}
+	return 0
+}
+
+type Withdrawal struct {
+	Asset     uint8
+	Sender    common.Address
+	To        common.Address
+	CreatedAt uint64
+	Delivered bool
+	Relayer   common.Address
+	Amount    *big.Int
+	Fee       *big.Int
+}
+
+type ReturnFact struct {
+	Minter common.Address
+	Number *big.Int
+	Asset  uint8
+	Sender common.Address
+	To     common.Address
+	Amount *big.Int
+}
+
+type ReturnState struct {
+	Asset       uint8
+	To          common.Address
+	Paid        bool
+	FinalizedAt uint64
+	FinalizedBy common.Address
+	Amount      *big.Int
+}
+
+type CarriedFact struct {
+	Number  *big.Int
+	Relayer common.Address
+}
+
+type Action struct {
+	Kind      uint8
+	Target    common.Address
+	CreatedAt uint64
+	PassedAt  uint64
+	Applied   bool
+	Carried   bool
+	Value     *big.Int
+}
+
+type RelayerInfo struct {
+	Status    uint8
+	Payee     common.Address
+	MinFee    *big.Int
+	Owed      *big.Int
+	LastNonce *big.Int
+	OpenNonce *big.Int
+}
+
+type RPC struct {
+	Provider string
+	Url      string //nolint:revive,staticcheck // must match the ABI field name
+	Active   bool
+}
+
+type Delivery struct {
+	Id          *big.Int //nolint:revive,staticcheck // must match the ABI field name
+	Asset       uint8
+	To          common.Address
+	Relayer     common.Address
+	BlockNumber uint64
+	Amount      *big.Int
+}
+
+type Return struct {
+	Asset       uint8
+	Sender      common.Address
+	To          common.Address
+	BlockNumber uint64
+	Amount      *big.Int
+}
+
+func mustABI(b []byte) abi.ABI {
+	a, err := abi.JSON(bytes.NewReader(b))
+	if err != nil {
+		panic("evmbridge: embedded ABI: " + err.Error())
+	}
+	return a
+}
+
+var (
+	hubABI     = mustABI(shared.HubABI)
+	setsABI    = mustABI(shared.SetsABI)
+	rpcsABI    = mustABI(shared.RpcsABI)
+	custodyABI = mustABI(shared.CustodyABI)
+	minterABI  = mustABI(shared.MinterABI)
+	tokenABI   = mustABI(shared.TokenABI)
+	allABIs    = []abi.ABI{hubABI, setsABI, rpcsABI, custodyABI, minterABI, tokenABI}
+)
+
+type caller interface {
+	CallContract(ctx context.Context, msg ethereum.CallMsg, block *big.Int) ([]byte, error)
+}
+
+// read calls a view function and returns its decoded outputs.
+func read(ctx context.Context, c caller, a *abi.ABI, addr common.Address, block *big.Int, method string, args ...any) ([]any, error) {
+	in, err := a.Pack(method, args...)
+	if err != nil {
+		return nil, fmt.Errorf("%s: %w", method, err)
+	}
+	out, err := c.CallContract(ctx, ethereum.CallMsg{To: &addr, Data: in}, block)
+	if err != nil {
+		return nil, fmt.Errorf("%s: %w", method, explain(err))
+	}
+	if len(out) == 0 {
+		return nil, fmt.Errorf("%s: no contract at %s", method, addr)
+	}
+	v, err := a.Unpack(method, out)
+	if err != nil {
+		return nil, fmt.Errorf("%s: %w", method, err)
+	}
+	return v, nil
+}
+
+// read1 is read for a single output, converted to T.
+func read1[T any](ctx context.Context, c caller, a *abi.ABI, addr common.Address, block *big.Int, method string, args ...any) (T, error) {
+	var zero T
+	v, err := read(ctx, c, a, addr, block, method, args...)
+	if err != nil {
+		return zero, err
+	}
+	return *abi.ConvertType(v[0], new(T)).(*T), nil
+}
+
+// explain turns a contract's custom error into its name.
+func explain(err error) error {
+	name, data := revertName(err)
+	if name == "" {
+		if !strings.Contains(err.Error(), "execution reverted") {
+			return err
+		}
+		name = "without a reason"
+	}
+	return &RevertError{Name: name, Data: data}
+}
+
+// RevertError is a contract refusing a call, with the name of its error.
+type RevertError struct {
+	Name string
+	Data []byte
+}
+
+func (e *RevertError) Error() string { return "reverted: " + e.Name }
+
+func revertName(err error) (string, []byte) {
+	de, ok := err.(interface{ ErrorData() any })
+	if !ok {
+		return "", nil
+	}
+	var data []byte
+	switch d := de.ErrorData().(type) {
+	case string:
+		data = common.FromHex(d)
+	case []byte:
+		data = d
+	}
+	if len(data) < 4 {
+		return "", nil
+	}
+	for i := range allABIs {
+		for _, e := range allABIs[i].Errors {
+			if bytes.Equal(e.ID[:4], data[:4]) {
+				return e.Name, data
+			}
+		}
+	}
+	if msg, err := abi.UnpackRevert(data); err == nil {
+		return msg, data
+	}
+	return "", nil
+}

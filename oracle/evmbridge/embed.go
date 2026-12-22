@@ -1,0 +1,22 @@
+// Package evmbridge holds what every EVM-bridge oracle client shares: the
+// contract ABIs and the test vectors (see docs/evm-bridge/SPEC.md).
+package evmbridge
+
+import _ "embed"
+
+var (
+	//go:embed abi/Hub.json
+	HubABI []byte
+	//go:embed abi/Sets.json
+	SetsABI []byte
+	//go:embed abi/Rpcs.json
+	RpcsABI []byte
+	//go:embed abi/Custody.json
+	CustodyABI []byte
+	//go:embed abi/Minter.json
+	MinterABI []byte
+	//go:embed abi/Token.json
+	TokenABI []byte
+	//go:embed vectors.json
+	Vectors []byte
+)

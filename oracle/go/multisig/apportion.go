@@ -43,6 +43,13 @@ type StakeEntry struct {
 //  5. threshold = ceil(10000 * thresholdPercent / 100);
 //  6. account_auths sorted by name; key_auths empty.
 func Apportion(entries []StakeEntry, thresholdPercent uint32) (steemtx.Authority, error) {
+	return ApportionLimit(entries, thresholdPercent, MaxAccountAuths)
+}
+
+// ApportionLimit is Apportion with another member limit; 0 means none. The EVM
+// bridge uses it with lowercase 0x addresses as accounts, which sort the same
+// way as the numbers they stand for.
+func ApportionLimit(entries []StakeEntry, thresholdPercent uint32, limit int) (steemtx.Authority, error) {
 	if thresholdPercent == 0 || thresholdPercent > 100 {
 		return steemtx.Authority{}, fmt.Errorf("multisig: threshold percent %d out of range 1..100", thresholdPercent)
 	}
@@ -67,8 +74,8 @@ func Apportion(entries []StakeEntry, thresholdPercent uint32) (steemtx.Authority
 		}
 		return vals[i].Account < vals[j].Account
 	})
-	if len(vals) > MaxAccountAuths {
-		vals = vals[:MaxAccountAuths]
+	if limit > 0 && len(vals) > limit {
+		vals = vals[:limit]
 	}
 
 	total := new(big.Int)

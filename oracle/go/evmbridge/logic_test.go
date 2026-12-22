@@ -1,0 +1,121 @@
+package evmbridge
+
+import (
+	"math/big"
+	"testing"
+	"time"
+
+	"github.com/ethereum/go-ethereum/common"
+	"github.com/stretchr/testify/require"
+)
+
+func ret(n int64, block uint64) Return {
+	return Return{Asset: 0, Sender: addr(n), To: addr(n), BlockNumber: block, Amount: big.NewInt(n)}
+}
+
+func state(final uint64, r ...Return) *remoteState { return &remoteState{Finalized: final, Returns: r} }
+
+func TestCombine(t *testing.T) {
+	// Only what both providers have in a finalized block counts.
+	a, ok := combine([]*remoteState{state(10, ret(1, 9), ret(2, 11)), state(9, ret(1, 9))})
+	require.True(t, ok)
+	require.Equal(t, []Return{ret(1, 9)}, a.Returns)
+
+	// A provider that's behind doesn't block and isn't a contradiction.
+	a, ok = combine([]*remoteState{state(10, ret(1, 9)), state(5)})
+	require.True(t, ok)
+	require.Empty(t, a.Returns)
+
+	// One provider lies: nothing is accepted from two, the majority of three is.
+	lie := ret(1, 9)
+	lie.Amount = big.NewInt(1e18)
+	_, ok = combine([]*remoteState{state(10, ret(1, 9)), state(10, lie)})
+	require.False(t, ok)
+	a, ok = combine([]*remoteState{state(10, ret(1, 9)), state(10, lie), state(10, ret(1, 9))})
+	require.True(t, ok)
+	require.Equal(t, []Return{ret(1, 9)}, a.Returns)
+	_, ok = combine([]*remoteState{state(10, ret(1, 9)), state(10, lie), state(10, ret(3, 9))})
+	require.False(t, ok)
+
+	// A set counts once two providers have it in a finalized block.
+	s := func(final, nonce uint64) *remoteState {
+		return &remoteState{Finalized: final, SetNonce: nonce, SetBlock: 8, SetHash: common.Hash{byte(nonce)}}
+	}
+	a, _ = combine([]*remoteState{s(9, 2), s(7, 2)})
+	require.Nil(t, a.Set)
+	a, _ = combine([]*remoteState{s(9, 2), s(8, 2)})
+	require.Equal(t, uint64(2), a.Set.SetNonce)
+	a, ok = combine([]*remoteState{s(9, 2), s(9, 1)})
+	require.True(t, ok)
+	require.Nil(t, a.Set)
+}
+
+func TestTurns(t *testing.T) {
+	list := []common.Address{addr(1), addr(2), addr(3)}
+	order := rank(list, "x")
+	require.ElementsMatch(t, list, order)
+	require.Equal(t, order, rank([]common.Address{addr(3), addr(1), addr(2)}, "x"), "same order for everyone")
+	start := time.Unix(1000, 0)
+	for s, want := range map[int]int{0: 0, 19: 0, 20: 1, 45: 2, 60: 0, 6021: 1} {
+		who, left := turn(order, start, start.Add(time.Duration(s)*time.Second), 20*time.Second)
+		require.Equal(t, order[want], who, s)
+		require.LessOrEqual(t, left, 20*time.Second)
+	}
+	who, _ := turn(order, start, start.Add(-time.Second), 20*time.Second)
+	require.Equal(t, common.Address{}, who)
+	require.Equal(t, order[2], rankFirst(list, "x", order[2])[0])
+	require.Equal(t, order, rankFirst(list, "x", common.Address{}))
+}
+
+func TestUnits(t *testing.T) {
+	for s, want := range map[string]string{"1": "1", "0.1": "0.1", "25000.000000000000000001": "25000.000000000000000001", "3.50": "3.5"} {
+		v, err := ParseUnits(s)
+		require.NoError(t, err)
+		require.Equal(t, want, Units(v))
+	}
+	for _, s := range []string{"", ".5", "-1", "1.0000000000000000001", "x", "1,5"} {
+		_, err := ParseUnits(s)
+		require.Error(t, err, s)
+	}
+}
+
+func TestStore(t *testing.T) {
+	dir, hub := t.TempDir(), addr(5)
+	st, err := openStore(dir, hub)
+	require.NoError(t, err)
+	require.NoError(t, st.update(func(s *savedState) { s.Alarm = "why"; s.Withdrawal = 4 }))
+	require.NoError(t, st.spend(big.NewInt(60)))
+	require.NoError(t, st.spend(big.NewInt(30)))
+	st, err = openStore(dir, hub) // a restart keeps the alarm and today's spending
+	require.NoError(t, err)
+	require.Equal(t, "why", st.alarm())
+	require.True(t, st.allowed(big.NewInt(10), big.NewInt(100)))
+	require.False(t, st.allowed(big.NewInt(11), big.NewInt(100)))
+	was, err := ClearAlarm(dir, hub)
+	require.NoError(t, err)
+	require.Equal(t, "why", was)
+	st, err = openStore(dir, addr(6)) // another hub starts over
+	require.NoError(t, err)
+	require.Zero(t, st.s.Withdrawal)
+
+	k1, made, err := BridgeKey("", dir)
+	require.NoError(t, err)
+	require.True(t, made)
+	k2, made, err := BridgeKey("", dir)
+	require.NoError(t, err)
+	require.False(t, made)
+	require.True(t, k1.Equal(k2))
+	_, _, err = BridgeKey("0xsecretish", dir)
+	require.NotContains(t, err.Error(), "secretish")
+}
+
+func TestParseRPCs(t *testing.T) {
+	l, err := ParseRPCs("mine=http://10.0.0.2:8545, https://a.publicnode.com,https://b.publicnode.com")
+	require.NoError(t, err)
+	require.Equal(t, "mine", l[0].Provider)
+	require.Equal(t, "publicnode.com", l[1].Provider)
+	require.Equal(t, l[1].Provider, l[2].Provider, "one company is one provider")
+	_, err = ParseRPCs("nonsense")
+	require.Error(t, err)
+	require.Error(t, NewRemote(56, addr(1)).Load(l[1:]), "one provider isn't enough")
+}
