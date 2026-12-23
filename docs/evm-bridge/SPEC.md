@@ -2,7 +2,7 @@
 
 **Status:** Draft 3, 23 December 2026. It adds the token list (§2.2) to draft 2 and describes the code on branch `release/v0.0.9a`:
 contracts in `contracts/evm-bridge/` (a submodule: <https://github.com/blazeapps007/evm-bridge>), the Go oracle in `oracle/go/evmbridge/`.
-Not audited, not on mainnet.
+Internal audit on 23 December 2026 (in the contracts repository, `audits/`): 4 High findings, not fixed yet. No independent audit. Not on mainnet.
 **Phase 1 (`v0.0.9a`):** STEEM, SBD and SHERPA between SteemVM and BNB Chain (56), with contracts on the running v0.0.9 chain.
 Validators can list more tokens from either chain by vote.
 **Phase 2 (`v0.0.9b`):** the SteemVM side moves into the chain, with slashing.
