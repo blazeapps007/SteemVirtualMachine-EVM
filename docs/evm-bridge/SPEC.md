@@ -28,14 +28,14 @@ fee on transfers.
 
 | Chain | Contract | Job | Code size |
 |---|---|---|---|
-| SteemVM | `SvmBridgeCustody` | Holds locked STEEM, SBD, SHERPA, later tokens and relay fees, and counts withdrawals. Mints and burns wrapped tokens from BNB. Enforces each cap and daily limit itself. Obeys one controller | 5.6 KB |
-| SteemVM | `SvmBridgeHub` | Transfers, signatures, confirmations, votes, relayers. The controller in phase 1. Holds no funds | 23.7 KB |
-| SteemVM | `SvmBridgeTokens` | The token list. Deployed between custody and the hub | 12.5 KB |
+| SteemVM | `SvmBridgeCustody` | Holds locked STEEM, SBD, SHERPA, later tokens and relay fees, and counts withdrawals. Mints and burns wrapped tokens from BNB. Enforces each cap and daily limit itself. Obeys one controller | 5.7 KB |
+| SteemVM | `SvmBridgeHub` | Transfers, signatures, confirmations, votes, relayers. The controller in phase 1. Holds no funds | 23.8 KB |
+| SteemVM | `SvmBridgeTokens` | The token list. Deployed between custody and the hub | 11.7 KB |
 | SteemVM | `SvmBridgeSets` | Bridge keys and validator sets, computed from the staking precompile `0x…0800`. Created by the hub | 10.9 KB |
 | SteemVM | `SvmBridgeRpcs` | The shared list of BNB RPC addresses. Created by the hub | 2.9 KB |
 | BNB | `BridgeMinter` | Checks signatures, mints and burns. Holds no funds | 20.7 KB |
-| BNB | `BridgeVault` | Holds tokens whose home is BNB; empty until one is listed. Also creates the wrapped tokens. Created by `BridgeMinter`, its only controller | 7.3 KB |
-| Both | `WrappedToken` | `wSTEEM` ("SteemVM STEEM"), `wSBD` ("SteemVM Steem Backed Dollars"), `wSHERPA` ("SteemVM Sherpa"); later ones are named "SteemVM " + the listed name. OpenZeppelin 5.7 ERC-20 with permit (the permit label is the name, or the symbol if the name is over 31 bytes). On BNB only `BridgeMinter` mints and burns; on SteemVM only custody | 3.6 KB |
+| BNB | `BridgeVault` | Holds tokens whose home is BNB; empty until one is listed. Also creates the wrapped tokens. Created by `BridgeMinter`, its only controller | 6.6 KB |
+| Both | `WrappedToken` | `wSTEEM` ("SteemVM STEEM"), `wSBD` ("SteemVM Steem Backed Dollars"), `wSHERPA` ("SteemVM Sherpa"); later ones are named "SteemVM " + the listed name. OpenZeppelin 5.7 ERC-20 with permit (the permit label is the name, or the symbol if the name is over 31 bytes). On BNB only `BridgeMinter` mints and burns; on SteemVM only custody | 3.4 KB |
 
 `SvmBridgeSets`, `SvmBridgeRpcs` and `SvmBridgeTokens` are separate only because one contract may not exceed 24 KB. Only the hub can
 change them, apart from registering a bridge key and describing a token.
