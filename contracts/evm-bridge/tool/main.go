@@ -13,6 +13,7 @@
 //	bridgetool attack <dir>                      strangers call everything they shouldn't
 //	bridgetool drill  <dir>                      a thief with 75% of the keys mints until stopped
 //	bridgetool show   <dir>
+//	bridgetool rename <node home>                make a stopped testnet node report the testnet's chain name
 //
 // <dir> holds config.json, keys.json and deploy.json. The deployer's key comes
 // from TESTNET_DEPLOYER_KEY and is never printed. The deployer keeps no rights.
@@ -35,6 +36,7 @@ import (
 
 	"github.com/cometbft/cometbft/p2p"
 	"github.com/cometbft/cometbft/privval"
+	dbm "github.com/cosmos/cosmos-db"
 	sdk "github.com/cosmos/cosmos-sdk/types"
 	"github.com/ethereum/go-ethereum"
 	"github.com/ethereum/go-ethereum/accounts/abi"
@@ -125,6 +127,9 @@ func run(args []string) error {
 	}
 	sdk.GetConfig().SetBech32PrefixForAccount("steem", "steempub")
 	cmd, dir, args := args[0], args[1], args[2:]
+	if cmd == "rename" {
+		return rename(dir)
+	}
 	var c Config
 	if err := load(dir, "config.json", &c); err != nil {
 		return err
@@ -174,6 +179,32 @@ func run(args []string) error {
 		return t.show()
 	}
 	return fmt.Errorf("unknown command %q", cmd)
+}
+
+// rename drops the genesis record from a node's state database, so that the node
+// reads its genesis file again. `in-place-testnet` renames the chain in the file and
+// in the blocks but leaves mainnet's name in that record, and clients that ask the
+// node for its chain name would sign for the wrong chain.
+func rename(home string) error {
+	var g struct {
+		ChainID string `json:"chain_id"`
+	}
+	if err := load(filepath.Join(home, "config"), "genesis.json", &g); err != nil {
+		return err
+	}
+	if !strings.Contains(g.ChainID, "-Testnet-") {
+		return fmt.Errorf("%q isn't a testnet", g.ChainID)
+	}
+	db, err := dbm.NewGoLevelDB("state", filepath.Join(home, "data"), nil)
+	if err != nil {
+		return err
+	}
+	defer db.Close()
+	if err := db.DeleteSync([]byte("genesisDoc")); err != nil {
+		return err
+	}
+	fmt.Println(home, "is", g.ChainID)
+	return nil
 }
 
 func load(dir, name string, v any) error {

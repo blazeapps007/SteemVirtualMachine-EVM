@@ -25,7 +25,11 @@ BIN=svm-bridge-testnet-bin
 P=svm-bridge-testnet
 cd "$HERE"
 
-dc() { KEYS="$BASE" RUN="$BASE/${RUN_NAME:-local}" docker compose "$@"; }
+# A run whose .env names a Steem node uses the whole oracle, price votes included; the others only the bridge.
+dc() {
+  local cmd="bridge run"; ! grep -qs '^ORACLE_STEEM_RPC=' "$HERE/${RUN_NAME:-local}.env" || cmd=""
+  KEYS="$BASE" RUN="$BASE/${RUN_NAME:-local}" ORACLE_CMD="$cmd" docker compose "$@"
+}
 box() { docker run --rm -v $BIN:/bin-testnet:ro "$@"; }
 tool() { # tool <run> args…
   local run=$1 cmd=$2; shift 2
@@ -84,6 +88,7 @@ I
   for n in 2 3 4 5; do
     docker run --rm -v ${P}_node1:/first:ro -v ${P}_node$n:/h -v "$BASE:/base:ro" --entrypoint sh $IMG /base/init.sh $n /first
   done
+  for n in 1 2 3 4 5; do box -v ${P}_node$n:/h --entrypoint /bin-testnet/bridgetool $IMG rename /h; done
   ;;
 up) dc up -d node1 node2 node3 node4 node5; sleep 15; a=$(height); sleep 15; echo "height $a -> $(height)" ;;
 down) dc --profile oracles --profile local stop ;;

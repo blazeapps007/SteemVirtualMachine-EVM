@@ -10,7 +10,8 @@ x-node: &node
 
 x-oracle: &oracle
   image: steemblazer/steemvmd:v0.0.9
-  entrypoint: ["/bin-testnet/steem-oracle-go", "bridge", "run"]
+  entrypoint: ["/bin-testnet/steem-oracle-go"]
+  command: ${ORACLE_CMD-bridge run}
   restart: unless-stopped
   logging: *logs
 
