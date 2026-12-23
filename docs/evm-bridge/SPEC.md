@@ -1,7 +1,8 @@
 # SteemVM EVM Bridge: Specification
 
 **Status:** Draft 3, 23 December 2026. It adds the token list (§2.2) to draft 2 and describes the code on branch `release/v0.0.9a`:
-contracts in `contracts/evm-bridge/`, the Go oracle in `oracle/go/evmbridge/`. Not audited, not on mainnet.
+contracts in `contracts/evm-bridge/` (a submodule: <https://github.com/blazeapps007/evm-bridge>), the Go oracle in `oracle/go/evmbridge/`.
+Not audited, not on mainnet.
 **Phase 1 (`v0.0.9a`):** STEEM, SBD and SHERPA between SteemVM and BNB Chain (56), with contracts on the running v0.0.9 chain.
 Validators can list more tokens from either chain by vote.
 **Phase 2 (`v0.0.9b`):** the SteemVM side moves into the chain, with slashing.
@@ -275,6 +276,8 @@ bridge without the Steem oracle, for testnets.
 - **Slashing for provably false signatures**, and a full audit, should come before any token from BNB with real value (USDT, WBNB).
 
 ## 14. Testing
+
+The contracts are a submodule, so fetch them first: `git submodule update --init`.
 
 - `contracts/evm-bridge/forge.sh test`: unit, fuzz and invariant tests.
 - `go test ./oracle/go/evmbridge`: vectors, provider agreement, turns, saved state.

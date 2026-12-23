@@ -1,0 +1,3 @@
+[submodule "contracts/evm-bridge"]
+	path = contracts/evm-bridge
+	url = https://github.com/blazeapps007/evm-bridge.git

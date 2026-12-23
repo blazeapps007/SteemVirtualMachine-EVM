@@ -1,9 +1,0 @@
-/lib/
-out/
-cache/
-broadcast/
-testnet/state/
-*.env
-!testnet/local.env
-!testnet/sepolia.env
-!testnet/bsctest.env
