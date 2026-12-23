@@ -9,5 +9,5 @@ get() { # name repo tag commit
   echo "lib/$1 $3 $have"
 }
 mkdir -p lib
-get openzeppelin-contracts https://github.com/OpenZeppelin/openzeppelin-contracts.git v5.4.0 "${OZ_COMMIT:-c64a1edb67b6e3f4a15cca8909c9482ad33a02b0}"
+get openzeppelin-contracts https://github.com/OpenZeppelin/openzeppelin-contracts.git v5.7.0 "${OZ_COMMIT:-cab19933c33c2ad1d4c7a84864a3601dddfd16f3}"
 get forge-std https://github.com/foundry-rs/forge-std.git v1.11.0 "${FS_COMMIT:-8e40513d678f392f398620b3ef2b418648b33e89}"

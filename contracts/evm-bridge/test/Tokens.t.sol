@@ -80,6 +80,39 @@ contract TokensTest is BaseTest {
         }
     }
 
+    /// @dev A permit label holds 31 bytes. A longer name must not stop a listing that validators voted for.
+    function test_longTokenNames() public {
+        T.Token[4] memory t = [extraRow(), usdtRow(), extraRow(), usdtRow()];
+        t[0].name = "12345678901234567890123"; // 31 bytes with "SteemVM "
+        t[1].name = "123456789012345678901234"; // 32
+        t[2].name = "1234567890123456789012345678901234567890123456789012345678901234"; // 64, the most allowed
+        t[2].token = address(new MockToken("Long", "LONG", 8));
+        t[3].name = t[2].name;
+        t[3].symbol = "SIXTEENCHARACTER";
+        t[3].token = address(new MockToken("Long", "LONG", 6));
+        for (uint256 i; i < 4; ++i) {
+            uint32 id = addToken(t[i]);
+            SvmBridgeTokens.Row memory r = tokens.token(id);
+            WrappedToken w = WrappedToken(t[i].chainId == REMOTE ? r.svmToken : r.remoteToken);
+            assertEq(w.name(), string.concat("SteemVM ", t[i].name));
+            (, string memory label,,,,,) = w.eip712Domain();
+            assertEq(label, i == 0 ? w.name() : w.symbol());
+            if (t[i].chainId != REMOTE) assertEq(address(w), minter.tokenOf(id), "predicted address");
+
+            (address owner, uint256 key) = makeAddrAndKey("permit owner");
+            bytes32 permitHash = keccak256(
+                abi.encode(
+                    keccak256("Permit(address owner,address spender,uint256 value,uint256 nonce,uint256 deadline)"),
+                    owner, bob, 5, 0, block.timestamp
+                )
+            );
+            (uint8 v, bytes32 rr, bytes32 ss) =
+                vm.sign(key, keccak256(abi.encodePacked(hex"1901", w.DOMAIN_SEPARATOR(), permitHash)));
+            w.permit(owner, bob, 5, block.timestamp, v, rr, ss);
+            assertEq(w.allowance(owner, bob), 5);
+        }
+    }
+
     function test_sherpaRoundTrip() public {
         sendOut(T.SHERPA, bob, 250_000 * ONE);
         assertEq(wSHERPA.balanceOf(bob), 250_000 * ONE);
