@@ -57,9 +57,27 @@ contract TokensTest is BaseTest {
         }
         assertEq(tokens.remoteVault(), address(vault));
         assertEq(wSHERPA.symbol(), "wSHERPA");
-        assertEq(wSHERPA.name(), "Wrapped Sherpa");
+        assertEq(wSHERPA.name(), "SteemVM Sherpa");
         assertEq(l[2].row.svmToken, address(sherpa));
         assertEq(wSHERPA.minter(), address(minter));
+    }
+
+    /// @dev The names holders see. Permit signatures use them too.
+    function test_firstTokenNames() public view {
+        assertEq(wSTEEM.name(), "SteemVM STEEM");
+        assertEq(wSTEEM.symbol(), "wSTEEM");
+        assertEq(wSTEEM.decimals(), 18);
+        assertEq(wSBD.name(), "SteemVM Steem Backed Dollars");
+        assertEq(wSBD.symbol(), "wSBD");
+        assertEq(wSBD.decimals(), 18);
+        assertEq(wSHERPA.name(), "SteemVM Sherpa");
+        assertEq(wSHERPA.symbol(), "wSHERPA");
+        assertEq(wSHERPA.decimals(), 18);
+        WrappedToken[3] memory w = [wSTEEM, wSBD, wSHERPA];
+        for (uint256 i; i < 3; ++i) {
+            (, string memory domainName,,,,,) = w[i].eip712Domain();
+            assertEq(domainName, w[i].name());
+        }
     }
 
     function test_sherpaRoundTrip() public {

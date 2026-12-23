@@ -10,7 +10,7 @@ contract FlowTest is BaseTest {
         assertEq(sets.weightIn(sets.activeHash(), vals[3].signer), 2499);
         assertEq(minter.setHash(), sets.activeHash());
         assertEq(wSTEEM.symbol(), "wSTEEM");
-        assertEq(wSTEEM.name(), "Wrapped STEEM");
+        assertEq(wSTEEM.name(), "SteemVM STEEM");
         assertEq(wSBD.symbol(), "wSBD");
         assertEq(wSBD.decimals(), 18);
         assertTrue(minter.isRelayer(relayer));

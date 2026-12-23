@@ -229,7 +229,7 @@ abstract contract BaseTest is Test {
     function firstTokens() internal view returns (T.Token[] memory t) {
         t = new T.Token[](3);
         t[0] = T.Token(LOCAL, address(0), 18, "STEEM", "STEEM", 25_000 * ONE, 5_000 * ONE, ONE);
-        t[1] = T.Token(LOCAL, address(sbd), 18, "SBD", "SBD", 100 * ONE, 50 * ONE, ONE / 10);
+        t[1] = T.Token(LOCAL, address(sbd), 18, "Steem Backed Dollars", "SBD", 100 * ONE, 50 * ONE, ONE / 10);
         t[2] = T.Token(LOCAL, address(sherpa), 18, "Sherpa", "SHERPA", 3_000_000 * ONE, 500_000 * ONE, 100 * ONE);
     }
 

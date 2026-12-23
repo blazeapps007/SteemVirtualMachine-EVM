@@ -22,8 +22,8 @@ contract WrappedToken is ERC20, ERC20Permit {
 
     /// @param name_ The original's name and symbol; the wrapped ones follow from them.
     constructor(string memory name_, string memory symbol_, uint8 decimals_)
-        ERC20(string.concat("Wrapped ", name_), string.concat("w", symbol_))
-        ERC20Permit(string.concat("Wrapped ", name_))
+        ERC20(string.concat("SteemVM ", name_), string.concat("w", symbol_))
+        ERC20Permit(string.concat("SteemVM ", name_))
     {
         _decimals = decimals_;
         minter = msg.sender;

@@ -60,7 +60,7 @@ library BridgeTypes {
         uint64 chainId; // its home: SteemVM's or BNB Chain's chain ID
         address token; // its address there; zero = STEEM
         uint8 decimals;
-        string name; // the original's; wrapped it becomes "Wrapped <name>" and "w<symbol>"
+        string name; // the original's; wrapped it becomes "SteemVM <name>" and "w<symbol>"
         string symbol;
         uint256 cap; // most that can be away from home
         uint256 dailyLimit;

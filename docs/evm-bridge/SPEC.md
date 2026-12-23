@@ -35,7 +35,7 @@ fee on transfers.
 | SteemVM | `SvmBridgeRpcs` | The shared list of BNB RPC addresses. Created by the hub | 2.9 KB |
 | BNB | `BridgeMinter` | Checks signatures, mints and burns. Holds no funds | 20.7 KB |
 | BNB | `BridgeVault` | Holds tokens whose home is BNB; empty until one is listed. Also creates the wrapped tokens. Created by `BridgeMinter`, its only controller | 7.3 KB |
-| Both | `WrappedToken` | `wSTEEM`, `wSBD`, `wSHERPA`, …: OpenZeppelin ERC-20 with permit. On BNB only `BridgeMinter` mints and burns; on SteemVM only custody | 3.6 KB |
+| Both | `WrappedToken` | `wSTEEM` ("SteemVM STEEM"), `wSBD` ("SteemVM Steem Backed Dollars"), `wSHERPA` ("SteemVM Sherpa"); later ones are named "SteemVM " + the listed name. OpenZeppelin ERC-20 with permit. On BNB only `BridgeMinter` mints and burns; on SteemVM only custody | 3.6 KB |
 
 `SvmBridgeSets`, `SvmBridgeRpcs` and `SvmBridgeTokens` are separate only because one contract may not exceed 24 KB. Only the hub can
 change them, apart from registering a bridge key and describing a token.
