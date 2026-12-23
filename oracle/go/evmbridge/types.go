@@ -14,6 +14,7 @@ import (
 	"fmt"
 	"math/big"
 	"strings"
+	"time"
 
 	"github.com/ethereum/go-ethereum"
 	"github.com/ethereum/go-ethereum/accounts/abi"
@@ -157,13 +158,26 @@ type Action struct {
 	Value     *big.Int
 }
 
+// nonce is what stands for action number n in the signatures and on BNB: the
+// time it was proposed and its number.
+func (a Action) nonce(n uint64) uint64 { return a.CreatedAt<<32 | n }
+
+// numberOf is the hub's number of an action, and timeOf when it was proposed.
+func numberOf(nonce uint64) uint64  { return nonce & 0xffffffff }
+func timeOf(nonce uint64) time.Time { return unix(nonce >> 32) }
+
+// hash is the EIP-712 struct hash of action number n.
+func (a Action) hash(n uint64) common.Hash {
+	return HashAction(bigU(a.nonce(n)), a.Kind, a.Target, a.Value)
+}
+
 type RelayerInfo struct {
-	Status    uint8
-	Payee     common.Address
-	MinFee    *big.Int
-	Owed      *big.Int
-	LastNonce *big.Int
-	OpenNonce *big.Int
+	Status   uint8
+	Payee    common.Address // zero = the operator address
+	MinFee   *big.Int
+	Owed     *big.Int
+	LastVote *big.Int
+	OpenVote *big.Int
 }
 
 // Token is one entry of the token list, as validators vote on it: its home
@@ -239,6 +253,7 @@ func mustABI(b []byte) abi.ABI {
 
 var (
 	hubABI     = mustABI(shared.HubABI)
+	votesABI   = mustABI(shared.VotesABI)
 	setsABI    = mustABI(shared.SetsABI)
 	rpcsABI    = mustABI(shared.RpcsABI)
 	tokensABI  = mustABI(shared.TokensABI)
@@ -246,7 +261,7 @@ var (
 	vaultABI   = mustABI(shared.VaultABI)
 	minterABI  = mustABI(shared.MinterABI)
 	tokenABI   = mustABI(shared.TokenABI)
-	allABIs    = []abi.ABI{hubABI, setsABI, rpcsABI, tokensABI, custodyABI, vaultABI, minterABI, tokenABI}
+	allABIs    = []abi.ABI{hubABI, votesABI, setsABI, rpcsABI, tokensABI, custodyABI, vaultABI, minterABI, tokenABI}
 )
 
 type caller interface {
@@ -333,6 +348,7 @@ func revertName(err error) (string, []byte) {
 
 // These are for tools that call the contracts.
 func HubABI() abi.ABI    { return hubABI }
+func VotesABI() abi.ABI  { return votesABI }
 func TokensABI() abi.ABI { return tokensABI }
 func VaultABI() abi.ABI  { return vaultABI }
 func MinterABI() abi.ABI { return minterABI }

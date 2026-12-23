@@ -13,9 +13,11 @@ import (
 	"github.com/ethereum/go-ethereum"
 	"github.com/ethereum/go-ethereum/accounts/abi"
 	"github.com/ethereum/go-ethereum/common"
+	"github.com/ethereum/go-ethereum/common/hexutil"
 	"github.com/ethereum/go-ethereum/core/types"
 	"github.com/ethereum/go-ethereum/crypto"
 	"github.com/ethereum/go-ethereum/ethclient"
+	"github.com/ethereum/go-ethereum/rpc"
 )
 
 // Hub talks to the contracts on SteemVM through the validator's OWN node.
@@ -25,8 +27,8 @@ type Hub struct {
 	key     *ecdsa.PrivateKey // bridge key
 	Self    common.Address
 
-	Addr, Sets, Rpcs, Tokens, Custody common.Address
-	RemoteChainID                     uint64
+	Addr, Votes, Sets, Rpcs, Tokens, Custody common.Address
+	RemoteChainID                            uint64
 
 	sendMu sync.Mutex
 	setMu  sync.Mutex
@@ -47,7 +49,7 @@ func OpenHub(ctx context.Context, nodeEVM string, hub common.Address, key *ecdsa
 	for _, f := range []struct {
 		name string
 		to   *common.Address
-	}{{"sets", &h.Sets}, {"rpcs", &h.Rpcs}, {"tokens", &h.Tokens}, {"custody", &h.Custody}} {
+	}{{"votes", &h.Votes}, {"sets", &h.Sets}, {"rpcs", &h.Rpcs}, {"tokens", &h.Tokens}, {"custody", &h.Custody}} {
 		if *f.to, err = read1[common.Address](ctx, c, &hubABI, hub, nil, f.name); err != nil {
 			return nil, fmt.Errorf("bridge hub %s: %w", hub, err)
 		}
@@ -64,6 +66,61 @@ func setsRead[T any](ctx context.Context, h *Hub, method string, args ...any) (T
 	return read1[T](ctx, h.c, &setsABI, h.Sets, nil, method, args...)
 }
 
+func votesRead[T any](ctx context.Context, h *Hub, method string, args ...any) (T, error) {
+	return read1[T](ctx, h.c, &votesABI, h.Votes, nil, method, args...)
+}
+
+// readMany calls one view function many times in few requests. Anyone can add
+// transfers, and any validator votes, so one request each would slow every duty
+// down.
+func readMany[T any](ctx context.Context, h *Hub, a *abi.ABI, addr common.Address, method string, args [][]any) ([]T, error) {
+	const size = 100
+	out := make([]T, 0, len(args))
+	for len(args) > 0 {
+		part := args[:min(size, len(args))]
+		args = args[len(part):]
+		batch := make([]rpc.BatchElem, len(part))
+		for i, x := range part {
+			in, err := a.Pack(method, x...)
+			if err != nil {
+				return nil, fmt.Errorf("%s: %w", method, err)
+			}
+			batch[i] = rpc.BatchElem{Method: "eth_call", Result: new(hexutil.Bytes),
+				Args: []any{map[string]any{"to": addr, "data": hexutil.Bytes(in)}, "latest"}}
+		}
+		if err := h.c.Client().BatchCallContext(ctx, batch); err != nil {
+			return nil, fmt.Errorf("%s: %w", method, err)
+		}
+		for _, b := range batch {
+			if b.Error != nil {
+				return nil, fmt.Errorf("%s: %w", method, explain(b.Error))
+			}
+			v, err := a.Unpack(method, *b.Result.(*hexutil.Bytes))
+			if err != nil {
+				return nil, fmt.Errorf("%s: %w", method, err)
+			}
+			out = append(out, *abi.ConvertType(v[0], new(T)).(*T))
+		}
+	}
+	return out, nil
+}
+
+// Age is how old the node's newest block is. A node that is catching up shows an
+// old state as if it were now.
+func (h *Hub) Age(ctx context.Context) (time.Duration, error) {
+	b, err := h.c.HeaderByNumber(ctx, nil)
+	if err != nil { // the node can't show a block until it has indexed its transactions
+		n, nerr := h.c.BlockNumber(ctx)
+		if nerr != nil || n == 0 {
+			return 0, err
+		}
+		if b, err = h.c.HeaderByNumber(ctx, bigU(n-1)); err != nil {
+			return 0, err
+		}
+	}
+	return time.Since(unix(b.Time)), nil
+}
+
 func custodyRead[T any](ctx context.Context, h *Hub, method string, args ...any) (T, error) {
 	return read1[T](ctx, h.c, &custodyABI, h.Custody, nil, method, args...)
 }
@@ -71,6 +128,9 @@ func custodyRead[T any](ctx context.Context, h *Hub, method string, args ...any)
 // View is the hub's state at the start of a pass.
 type View struct {
 	Paused, Retired bool
+	PausedAt        uint64
+	PauseNonce      uint64 // nonce of the latest pause that passed
+	Lifted          uint64 // every pause up to this one is over
 	Minter          common.Address
 	ActiveHash      common.Hash
 	PendingHash     common.Hash
@@ -123,11 +183,20 @@ func (h *Hub) View(ctx context.Context) (*View, error) {
 	if err != nil {
 		return nil, err
 	}
-	count, err := hubRead[*big.Int](ctx, h, "actionCount")
-	if err != nil {
+	v.LastID = last.Uint64()
+	if v.PausedAt, err = hubRead[uint64](ctx, h, "pausedAt"); err != nil {
 		return nil, err
 	}
-	v.LastID, v.Actions = last.Uint64(), count.Uint64()
+	for _, f := range []struct {
+		name string
+		to   *uint64
+	}{{"count", &v.Actions}, {"pauseNonce", &v.PauseNonce}, {"lifted", &v.Lifted}} {
+		x, err := votesRead[*big.Int](ctx, h, f.name)
+		if err != nil {
+			return nil, err
+		}
+		*f.to = x.Uint64()
+	}
 	return &v, nil
 }
 
@@ -162,12 +231,48 @@ func (h *Hub) Withdrawal(ctx context.Context, id uint64) (Withdrawal, error) {
 	return hubRead[Withdrawal](ctx, h, "withdrawal", bigU(id))
 }
 
-func (h *Hub) Action(ctx context.Context, nonce uint64) (Action, error) {
-	return hubRead[Action](ctx, h, "action", bigU(nonce))
+// Withdrawals reads several transfers at once.
+func (h *Hub) Withdrawals(ctx context.Context, ids []uint64) ([]Withdrawal, error) {
+	return readMany[Withdrawal](ctx, h, &hubABI, h.Addr, "withdrawal", numbers(ids))
+}
+
+func (h *Hub) Action(ctx context.Context, n uint64) (Action, error) {
+	return votesRead[Action](ctx, h, "action", bigU(n))
+}
+
+// ActionList reads several votes at once.
+func (h *Hub) ActionList(ctx context.Context, ns []uint64) ([]Action, error) {
+	return readMany[Action](ctx, h, &votesABI, h.Votes, "action", numbers(ns))
+}
+
+func numbers(ns []uint64) [][]any {
+	out := make([][]any, len(ns))
+	for i, n := range ns {
+		out[i] = []any{bigU(n)}
+	}
+	return out
+}
+
+// upTo lists the numbers from a to b.
+func upTo(a, b uint64) []uint64 {
+	var out []uint64
+	for ; a <= b; a++ {
+		out = append(out, a)
+	}
+	return out
 }
 
 func (h *Hub) ReturnState(ctx context.Context, minter common.Address, number uint64) (ReturnState, error) {
 	return hubRead[ReturnState](ctx, h, "returnState", minter, bigU(number))
+}
+
+// ReturnStates reads several returns at once.
+func (h *Hub) ReturnStates(ctx context.Context, minter common.Address, numbers []uint64) ([]ReturnState, error) {
+	args := make([][]any, len(numbers))
+	for i, n := range numbers {
+		args[i] = []any{minter, bigU(n)}
+	}
+	return readMany[ReturnState](ctx, h, &hubABI, h.Addr, "returnState", args)
 }
 
 func (h *Hub) HasVoted(ctx context.Context, key common.Hash) (bool, error) {
@@ -274,6 +379,21 @@ func (h *Hub) Amount(ctx context.Context, asset uint32, v *big.Int) string {
 	return UnitsOf(v, t.Decimals) + " " + t.Symbol
 }
 
+// OnChainError means a transaction was mined and failed, so its gas is gone.
+type OnChainError struct {
+	Tx  common.Hash
+	Why error
+}
+
+func (e *OnChainError) Error() string {
+	if e.Why == nil {
+		return fmt.Sprintf("transaction %s failed", e.Tx)
+	}
+	return fmt.Sprintf("transaction %s failed: %v", e.Tx, e.Why)
+}
+
+func (e *OnChainError) Unwrap() error { return e.Why }
+
 // errNotMined means a transaction was sent and didn't show up in time.
 var errNotMined = errors.New("transaction not mined in time")
 
@@ -281,6 +401,37 @@ var errNotMined = errors.New("transaction not mined in time")
 // waits for it. A call that would fail is never sent, so it costs nothing.
 func (h *Hub) Send(ctx context.Context, a *abi.ABI, to common.Address, method string, args ...any) error {
 	return h.sendGas(ctx, 250_000, a, to, method, args...)
+}
+
+// RPCByID looks up one RPC address, in use or only recorded. Its Url is empty if
+// it's neither.
+func (h *Hub) RPCByID(ctx context.Context, id common.Hash) (RPC, error) {
+	return read1[RPC](ctx, h.c, &rpcsABI, h.Rpcs, nil, "get", [32]byte(id))
+}
+
+// maxTxGas is the most gas one transaction may have (EIP-7825).
+const maxTxGas = 1 << 24
+
+// payGas is the most gas a payout may have. The contract gives the recipient
+// 100,000 at most, so more would mean something is wrong.
+const payGas = 1_000_000
+
+// bridgeKeyReserve stays on the bridge key for signing and pausing (0.1 STEEM):
+// payouts, which strangers can trigger, may not use it up.
+var bridgeKeyReserve = big.NewInt(100_000_000_000_000_000)
+
+var errReserve = errors.New("the bridge key is almost empty: send it about 1 STEEM. Payouts wait, so it can still sign")
+
+// PayOut pays a finalized return with a gas limit nobody else can raise.
+func (h *Hub) PayOut(ctx context.Context, minter common.Address, number uint64) error {
+	have, err := h.c.BalanceAt(ctx, h.Self, nil)
+	if err != nil {
+		return err
+	}
+	if have.Cmp(bridgeKeyReserve) < 0 {
+		return errReserve
+	}
+	return h.send(ctx, h.key, 0, payGas, &hubABI, h.Addr, "payOut", minter, bigU(number))
 }
 
 // listingGas is what the vote that completes a listing needs on top: it creates
@@ -291,6 +442,10 @@ const listingGas = 2_500_000
 // reaches 7500 does more work than the ones before it, and it may turn out to be
 // ours after the estimate.
 func (h *Hub) sendGas(ctx context.Context, spare uint64, a *abi.ABI, to common.Address, method string, args ...any) error {
+	return h.send(ctx, h.key, spare, maxTxGas, a, to, method, args...)
+}
+
+func (h *Hub) send(ctx context.Context, key *ecdsa.PrivateKey, spare, limit uint64, a *abi.ABI, to common.Address, method string, args ...any) error {
 	data, err := a.Pack(method, args...)
 	if err != nil {
 		return fmt.Errorf("%s: %w", method, err)
@@ -298,7 +453,7 @@ func (h *Hub) sendGas(ctx context.Context, spare uint64, a *abi.ABI, to common.A
 	h.sendMu.Lock()
 	defer h.sendMu.Unlock()
 	for try := 0; ; try++ {
-		err := h.sendOnce(ctx, spare, to, method, data)
+		err := h.sendOnce(ctx, key, spare, limit, to, method, data)
 		if err == nil || try == 5 || !nonceClash(err) || !sleep(ctx, 4*time.Second) {
 			return err
 		}
@@ -316,22 +471,34 @@ func nonceClash(err error) bool {
 	return false
 }
 
-func (h *Hub) sendOnce(ctx context.Context, spare uint64, to common.Address, method string, data []byte) error {
-	gas, err := h.c.EstimateGas(ctx, ethereum.CallMsg{From: h.Self, To: &to, Data: data})
+// gasLimit adds a margin to an estimate without going over the limit.
+func gasLimit(estimate, spare, limit uint64) (uint64, error) {
+	if estimate > limit {
+		return 0, fmt.Errorf("needs %d gas, more than the %d allowed", estimate, limit)
+	}
+	return min(estimate+estimate/2+spare, limit), nil
+}
+
+func (h *Hub) sendOnce(ctx context.Context, key *ecdsa.PrivateKey, spare, limit uint64, to common.Address, method string, data []byte) error {
+	from := crypto.PubkeyToAddress(key.PublicKey)
+	call := ethereum.CallMsg{From: from, To: &to, Data: data}
+	gas, err := h.c.EstimateGas(ctx, call)
 	if err != nil {
 		return fmt.Errorf("%s: %w", method, explain(err))
 	}
-	gas += gas/2 + spare
+	if gas, err = gasLimit(gas, spare, limit); err != nil {
+		return fmt.Errorf("%s: %w", method, err)
+	}
 	price, err := h.c.SuggestGasPrice(ctx)
 	if err != nil {
 		return err
 	}
 	price.Mul(price, big.NewInt(5)).Div(price, big.NewInt(4))
-	nonce, err := h.c.PendingNonceAt(ctx, h.Self)
+	nonce, err := h.c.PendingNonceAt(ctx, from)
 	if err != nil {
 		return err
 	}
-	tx, err := types.SignNewTx(h.key, types.LatestSignerForChainID(h.chainID), &types.LegacyTx{
+	tx, err := types.SignNewTx(key, types.LatestSignerForChainID(h.chainID), &types.LegacyTx{
 		Nonce: nonce, GasPrice: price, Gas: gas, To: &to, Data: data,
 	})
 	if err != nil {
@@ -345,10 +512,11 @@ func (h *Hub) sendOnce(ctx context.Context, spare uint64, to common.Address, met
 		if r, err := h.c.TransactionReceipt(ctx, tx.Hash()); err == nil {
 			if r.Status != types.ReceiptStatusSuccessful {
 				// Somebody else was faster, most likely. The same call now says why.
-				if _, err := h.c.EstimateGas(ctx, ethereum.CallMsg{From: h.Self, To: &to, Data: data}); err != nil {
-					return fmt.Errorf("%s: transaction %s failed: %w", method, tx.Hash(), explain(err))
+				failed := &OnChainError{Tx: tx.Hash()}
+				if _, err := h.c.EstimateGas(ctx, call); err != nil {
+					failed.Why = explain(err)
 				}
-				return fmt.Errorf("%s: transaction %s failed", method, tx.Hash())
+				return fmt.Errorf("%s: %w", method, failed)
 			}
 			return nil
 		}

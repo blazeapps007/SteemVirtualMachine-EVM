@@ -10,6 +10,7 @@ import (
 	"sort"
 	"strconv"
 	"strings"
+	"time"
 
 	"github.com/ethereum/go-ethereum/accounts/abi"
 	"github.com/ethereum/go-ethereum/common"
@@ -40,7 +41,8 @@ const Usage = `usage: steem-oracle-go bridge <command>
   set-relay-reward <amount>        vote for the STEEM paid per set update or setting
   add-rpc <provider> <url>         vote to add a shared RPC address
   remove-rpc <provider> <url>
-  migrate <new minter address>     vote to replace the contract on the other chain
+  migrate <new minter address>     vote to replace the contract on the other chain; the current
+                                   contract's own address cancels a migration that is waiting
   clear-alarm                      let this oracle sign again after an alarm
 
 <token> is a symbol from the list (steem, sbd, sherpa) or <chain id>:<token address>.
@@ -117,16 +119,21 @@ func Command(ctx context.Context, cfg Config, args []string, out io.Writer) erro
 					real.Name, real.Symbol, real.Decimals, info.Name, info.Symbol, info.Decimals)
 			}
 		}
+		if a.Kind == KindMigrate {
+			if err := checkMigration(ctx, cfg, h, v, a.Target); err != nil {
+				return err
+			}
+		}
 		fmt.Fprintf(out, "voting for action %d: %s\n", n, describe(ctx, h, a))
-		return already(SignAction(ctx, h, cfg.BridgeKey, v.Domain, n, a.Kind, a.Target, a.Value))
+		return already(SignAction(ctx, h, cfg.BridgeKey, v.Domain, n, a))
 	}
-	kind, target, value, err := proposal(ctx, cfg, h, cmd, args)
+	kind, target, value, err := proposal(ctx, cfg, h, v, out, cmd, args)
 	if err != nil {
 		return err
 	}
-	n, err := vote(ctx, cfg, h, v, kind, target, value)
+	n, _, err := Vote(ctx, h, cfg.BridgeKey, v, kind, target, value)
 	if err != nil {
-		return err
+		return already(err)
 	}
 	fmt.Fprintf(out, "voted for action %d: %s\nOthers approve it with: bridge approve %d\n", n,
 		describe(ctx, h, Action{Kind: kind, Target: target, Value: value}), n)
@@ -134,7 +141,7 @@ func Command(ctx context.Context, cfg Config, args []string, out io.Writer) erro
 }
 
 // proposal turns a command into an action.
-func proposal(ctx context.Context, cfg Config, h *Hub, cmd string, args []string) (uint8, common.Address, *big.Int, error) {
+func proposal(ctx context.Context, cfg Config, h *Hub, view *View, out io.Writer, cmd string, args []string) (uint8, common.Address, *big.Int, error) {
 	none, zero := common.Address{}, new(big.Int)
 	fail := func(err error) (uint8, common.Address, *big.Int, error) { return 0, none, nil, err }
 	want := func(n int) error {
@@ -151,7 +158,8 @@ func proposal(ctx context.Context, cfg Config, h *Hub, cmd string, args []string
 		if cmd == "pause" {
 			return KindPause, none, zero, nil
 		}
-		return KindUnpause, none, zero, nil
+		value, err := pauseToLift(ctx, cfg, h, view, out)
+		return KindUnpause, none, value, err
 	case "set-cap", "set-daily-limit", "set-min":
 		if err := want(2); err != nil {
 			return fail(err)
@@ -163,6 +171,11 @@ func proposal(ctx context.Context, cfg Config, h *Hub, cmd string, args []string
 		v, err := ParseUnitsOf(args[1], t.Info.Decimals)
 		if err != nil {
 			return fail(err)
+		}
+		if cmd == "set-daily-limit" {
+			if err := warnLarger(ctx, h, view, out, id, t, v); err != nil {
+				return fail(err)
+			}
 		}
 		return map[string]uint8{"set-cap": KindSetCap, "set-daily-limit": KindSetDailyLimit, "set-min": KindSetMinAmount}[cmd], assetTarget(id), v, nil
 	case "add-token":
@@ -209,14 +222,12 @@ func proposal(ctx context.Context, cfg Config, h *Hub, cmd string, args []string
 		if err := checkRPC(ctx, h.RemoteChainID, args[1]); err != nil {
 			return fail(err)
 		}
-		known, err := h.RPCList(ctx)
+		known, err := h.RPCByID(ctx, id)
 		if err != nil {
 			return fail(err)
 		}
-		for _, e := range known {
-			if e.Provider == args[0] && e.Url == args[1] {
-				return KindAddRPC, none, id.Big(), nil
-			}
+		if known.Url != "" {
+			return KindAddRPC, none, id.Big(), nil
 		}
 		if err := h.Send(ctx, &hubABI, h.Addr, "describeRpc", args[0], args[1]); err != nil {
 			return fail(err)
@@ -229,25 +240,98 @@ func proposal(ctx context.Context, cfg Config, h *Hub, cmd string, args []string
 		if !common.IsHexAddress(args[0]) {
 			return fail(fmt.Errorf("%q is not an address", args[0]))
 		}
-		return KindMigrate, common.HexToAddress(args[0]), zero, nil
+		target := common.HexToAddress(args[0])
+		if err := checkMigration(ctx, cfg, h, view, target); err != nil {
+			return fail(err)
+		}
+		return KindMigrate, target, zero, nil
 	}
 	return fail(fmt.Errorf("unknown command %q\n\n%s", cmd, Usage))
 }
 
-// vote joins an open action that says the same, or creates it.
-func vote(ctx context.Context, cfg Config, h *Hub, v *View, kind uint8, target common.Address, value *big.Int) (uint64, error) {
-	n := v.Actions + 1
-	for i := v.Actions; i > 0 && i+200 > v.Actions; i-- {
-		a, err := h.Action(ctx, i)
-		if err != nil {
-			return 0, err
+// checkMigration refuses a new BridgeMinter that wasn't deployed to replace the one
+// in use. The contract checks the same, but only when the vote is carried. The
+// address in use is fine: it cancels a waiting migration.
+func checkMigration(ctx context.Context, cfg Config, h *Hub, v *View, target common.Address) error {
+	if target == v.Minter {
+		return nil
+	}
+	remote, err := openRemote(ctx, cfg, h)
+	if err != nil {
+		return err
+	}
+	type origin struct {
+		Previous, Hub common.Address
+		Chain         uint64
+	}
+	got, _, err := onTwo(ctx, remote, func(ctx context.Context, c *ethclient.Client) (o origin, err error) {
+		if code, err := c.CodeAt(ctx, target, nil); err != nil || len(code) == 0 {
+			return o, err
 		}
-		if a.Kind == kind && a.Target == target && a.Value.Cmp(value) == 0 && a.PassedAt == 0 && !finished(a) {
-			n = i
-			break
+		if o.Previous, err = read1[common.Address](ctx, c, &minterABI, target, nil, "previous"); err != nil {
+			return o, err
+		}
+		if o.Hub, err = read1[common.Address](ctx, c, &minterABI, target, nil, "svmHub"); err != nil {
+			return o, err
+		}
+		o.Chain, err = read1[uint64](ctx, c, &minterABI, target, nil, "svmChainId")
+		return o, err
+	})
+	if err != nil {
+		return fmt.Errorf("can't check the new contract: %w", err)
+	}
+	for _, o := range got {
+		if o != (origin{v.Minter, h.Addr, h.chainID.Uint64()}) {
+			return fmt.Errorf("not voting: %s wasn't deployed to replace %s", target, v.Minter)
 		}
 	}
-	return n, already(SignAction(ctx, h, cfg.BridgeKey, v.Domain, n, kind, target, value))
+	return nil
+}
+
+// pauseToLift is the nonce of the latest pause on either side: what an unpause has
+// to name, so it can't lift one that comes later.
+func pauseToLift(ctx context.Context, cfg Config, h *Hub, v *View, out io.Writer) (*big.Int, error) {
+	latest := v.PauseNonce
+	remote, err := openRemote(ctx, cfg, h)
+	if err != nil {
+		return nil, err
+	}
+	got, _, err := onTwo(ctx, remote, func(ctx context.Context, c *ethclient.Client) (*big.Int, error) {
+		return read1[*big.Int](ctx, c, &minterABI, v.Minter, nil, "lastPause")
+	})
+	if err != nil {
+		return nil, fmt.Errorf("can't read the latest pause on the other chain: %w", err)
+	}
+	for _, x := range got {
+		latest = max(latest, x.Uint64())
+	}
+	if latest == 0 {
+		return nil, errors.New("the bridge was never paused")
+	}
+	fmt.Fprintf(out, "lifting every pause up to the one of %s\n", timeOf(latest).UTC().Format(time.DateTime+" MST"))
+	return bigU(latest), nil
+}
+
+// warnLarger tells the operator which open transfers a lower daily limit would
+// hold back: the other chain never lets a single one above the limit through.
+func warnLarger(ctx context.Context, h *Hub, v *View, out io.Writer, asset uint32, t TokenRow, limit *big.Int) error {
+	const look = 5000
+	list, err := h.Withdrawals(ctx, upTo(max(1, v.LastID-min(v.LastID, look)), v.LastID))
+	if err != nil {
+		return err
+	}
+	n, sum := 0, new(big.Int)
+	for _, w := range list {
+		if w.Asset == asset && !w.Delivered && w.Amount.Cmp(limit) > 0 {
+			n++
+			sum.Add(sum, w.Amount)
+		}
+	}
+	if n > 0 {
+		fmt.Fprintf(out, "WARNING: %d open transfer(s) are larger than this limit, %s %s together. They can't be delivered until the limit is raised again.\n",
+			n, UnitsOf(sum, t.Info.Decimals), t.Info.Symbol)
+	}
+	return nil
 }
 
 func already(err error) error {
@@ -308,12 +392,8 @@ func describe(ctx context.Context, h *Hub, a Action) string {
 	case KindRelayerBalance, KindRelayReward:
 		return name + " " + Units(a.Value)
 	case KindAddRPC, KindRemoveRPC:
-		if list, err := h.RPCList(ctx); err == nil {
-			for _, e := range list {
-				if RPCID(e.Provider, e.Url).Big().Cmp(a.Value) == 0 {
-					return fmt.Sprintf("%s %s %s", name, e.Provider, e.Url)
-				}
-			}
+		if e, err := h.RPCByID(ctx, common.BigToHash(a.Value)); err == nil && e.Url != "" {
+			return fmt.Sprintf("%s %s %s", name, e.Provider, e.Url)
 		}
 		return fmt.Sprintf("%s id %#x", name, a.Value)
 	}
@@ -322,15 +402,16 @@ func describe(ctx context.Context, h *Hub, a Action) string {
 
 func listActions(ctx context.Context, h *Hub, v *View, all bool, out io.Writer) error {
 	shown := 0
+	list, err := h.ActionList(ctx, upTo(1, v.Actions))
+	if err != nil {
+		return err
+	}
 	for n := v.Actions; n > 0; n-- {
-		a, err := h.Action(ctx, n)
-		if err != nil {
-			return err
-		}
+		a := list[n-1]
 		if finished(a) && !all {
 			continue
 		}
-		who, _, _, err := h.Signatures(ctx, Digest(v.Domain, HashAction(bigU(n), a.Kind, a.Target, a.Value)))
+		who, _, _, err := h.Signatures(ctx, Digest(v.Domain, a.hash(n)))
 		if err != nil {
 			return err
 		}
@@ -406,6 +487,15 @@ func status(ctx context.Context, cfg Config, h *Hub, out io.Writer) error {
 	}
 	s := a.States[0]
 	fmt.Fprintf(out, "chain %d (from %s): set %d, paused %t\n", h.RemoteChainID, strings.Join(names, " and "), s.SetNonce, s.Paused)
+	if s.Next.ReadyAt != 0 {
+		note := ""
+		if set, err := h.Set(ctx, s.Next.Hash); err != nil {
+			return err
+		} else if set.Nonce == 0 {
+			note = ". STEEMVM NEVER MADE IT: vote to pause"
+		}
+		fmt.Fprintf(out, "  set %d takes effect there after %s%s\n", s.Next.Nonce, unix(s.Next.ReadyAt).UTC().Format(time.DateTime+" MST"), note)
+	}
 	tokens, err := h.Listed(ctx)
 	if err != nil {
 		return err

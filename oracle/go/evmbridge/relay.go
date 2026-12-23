@@ -2,6 +2,7 @@ package evmbridge
 
 import (
 	"context"
+	"crypto/ecdsa"
 	"errors"
 	"fmt"
 	"math/big"
@@ -12,6 +13,7 @@ import (
 	"github.com/ethereum/go-ethereum"
 	"github.com/ethereum/go-ethereum/common"
 	"github.com/ethereum/go-ethereum/core/types"
+	"github.com/ethereum/go-ethereum/crypto"
 	"github.com/ethereum/go-ethereum/ethclient"
 )
 
@@ -24,6 +26,7 @@ const (
 	// entry is removed.
 	dropAfter     = time.Hour
 	claimInterval = time.Hour
+	listCheck     = 5 * time.Minute
 )
 
 // claimMin is the least a relayer collects at once (0.1 STEEM), so claiming
@@ -36,6 +39,19 @@ type relayView struct {
 	tokens      map[uint32]TokenRow
 	withdrawals map[uint64]Withdrawal
 	actions     map[uint64]Action
+
+	bnbOf common.Address // the BNB contract bnb is about
+	bnb   *bnbView       // nil until two providers agreed
+}
+
+// shareBNB remembers BNB's state. While the providers differ, the last one they
+// agreed on stays.
+func (r *Runner) shareBNB(minter common.Address, b *bnbView) {
+	r.relayMu.Lock()
+	defer r.relayMu.Unlock()
+	if b != nil || r.relay.bnbOf != minter {
+		r.relay.bnbOf, r.relay.bnb = minter, b
+	}
 }
 
 func (r *Runner) shareView(v *View, tokens map[uint32]TokenRow) {
@@ -82,12 +98,19 @@ type relayLoop struct {
 	items     map[string]*relayItem
 	wait      map[string]backoff
 	unbonded  map[common.Address]time.Time
+	listedAt  time.Time // when BNB's list was last compared with SteemVM's
+	unlisted  bool      // BNB didn't list this relayer then
 	queue     map[string]queueEntry
 	setSince  time.Time // when a set update was first needed
 	claimedAt time.Time
 
-	lastNonce uint64
-	lastPrice *big.Int
+	last map[common.Address]lastTx // per sending key
+}
+
+// lastTx is the newest transaction of a key, in case it has to be replaced.
+type lastTx struct {
+	nonce uint64
+	price *big.Int
 }
 
 // relayItem is what this relayer remembers about one message.
@@ -102,6 +125,7 @@ func (r *Runner) runRelayer(ctx context.Context) {
 	l := &relayLoop{
 		Runner: r, ctx: ctx, items: map[string]*relayItem{}, wait: map[string]backoff{},
 		unbonded: map[common.Address]time.Time{}, queue: map[string]queueEntry{},
+		last: map[common.Address]lastTx{},
 	}
 	for sleep(ctx, relayInterval) {
 		if err := l.pass(); err != nil && ctx.Err() == nil {
@@ -124,13 +148,9 @@ func (l *relayLoop) pass() error {
 	}
 	var errs []error
 	if l.v.member(l.hub.Self) && !alarmed {
-		errs = append(errs, l.membership(s.actions), l.dropUnbonded(), l.startSetUpdate(), l.applyVotes(s), l.claim())
+		errs = append(errs, l.membership(s.actions), l.dropUnbonded(), l.startSetUpdate(s), l.applyVotes(s), l.claim())
 	}
-	me := l.relayers[l.operator]
-	if !l.cfg.Relayer || (me.Status != relayerListed && me.Status != relayerPending) {
-		return errors.Join(errs...)
-	}
-	return errors.Join(append(errs, l.carry(me, s, alarmed))...)
+	return errors.Join(append(errs, l.carry(l.relayers[l.operator], s, alarmed))...)
 }
 
 // ------------------------------------------------------------- its own listing
@@ -139,10 +159,10 @@ func (l *relayLoop) pass() error {
 func (l *relayLoop) membership(actions map[uint64]Action) error {
 	me := l.relayers[l.operator]
 	stale := func() bool { // its request ran out of time
-		if me.OpenNonce == nil || me.OpenNonce.Sign() == 0 {
+		if me.OpenVote == nil || me.OpenVote.Sign() == 0 {
 			return true
 		}
-		n := me.OpenNonce.Uint64()
+		n := me.OpenVote.Uint64()
 		a, ok := actions[n]
 		if !ok { // newer than the shared list, or finished long ago
 			var err error
@@ -163,10 +183,25 @@ func (l *relayLoop) membership(actions map[uint64]Action) error {
 		payee = l.operator
 	}
 	switch me.Status {
-	case relayerLeaving:
-		return nil
+	case relayerLeaving: // it can only join again once it has left
+		if !stale() || !l.due("leave") {
+			return nil
+		}
+		return l.hubTx("leave", "leaveRelayer", "bridge: asked again to leave the relayer list")
 	case relayerListed, relayerPending:
-		if me.MinFee.Cmp(l.cfg.RelayerMinFee) == 0 && me.Payee == payee && (me.Status == relayerListed || !stale()) {
+		if gone, err := l.gone(me); gone || err != nil {
+			if err != nil || !l.due("leave") {
+				return err
+			}
+			// It joins again as soon as SteemVM knows that it left.
+			return l.hubTx("leave", "leaveRelayer", "bridge: BNB doesn't list this relayer any more, leaving to join again")
+		}
+		if me.Payee != payee && (me.Payee != common.Address{} || payee != l.operator) && l.due("payee") {
+			if err := l.setPayee(payee); err != nil {
+				return err
+			}
+		}
+		if me.MinFee.Cmp(l.cfg.RelayerMinFee) == 0 && (me.Status == relayerListed || !stale()) {
 			return nil
 		}
 	}
@@ -189,7 +224,36 @@ func (l *relayLoop) membership(actions map[uint64]Action) error {
 			return nil
 		}
 	}
-	return l.hubTx("register", "registerRelayer", "bridge: asked to be a relayer", l.cfg.RelayerMinFee, payee)
+	return l.hubTx("register", "registerRelayer", "bridge: asked to be a relayer", l.cfg.RelayerMinFee)
+}
+
+// gone reports that BNB doesn't list a relayer SteemVM lists: after a key theft,
+// thieves may have emptied the list. It has to look that way twice.
+func (l *relayLoop) gone(me RelayerInfo) (bool, error) {
+	if me.Status != relayerListed || l.v.Paused || time.Since(l.listedAt) < listCheck {
+		return false, nil
+	}
+	got, _, err := onTwo(l.ctx, l.remote, func(ctx context.Context, c *ethclient.Client) (bool, error) {
+		return read1[bool](ctx, c, &minterABI, l.v.Minter, nil, "isRelayer", l.operator)
+	})
+	if err != nil {
+		return false, err
+	}
+	was := l.unlisted
+	l.unlisted, l.listedAt = !got[0] && !got[1], time.Now()
+	return was && l.unlisted, nil
+}
+
+// setPayee is the one chore that needs the operator key: a stolen bridge key must
+// not be able to redirect the fees.
+func (l *relayLoop) setPayee(payee common.Address) error {
+	if err := l.hub.send(l.ctx, l.cfg.OperatorKey, 50_000, maxTxGas, &hubABI, l.hub.Addr, "setPayee", payee); err != nil {
+		l.postpone("payee", 5*time.Minute)
+		return err
+	}
+	delete(l.wait, "payee")
+	l.log.Info("bridge: relay fees go to another address now", "payee", payee)
+	return nil
 }
 
 // hubTx sends a chore to the hub and retries it later if it fails.
@@ -248,10 +312,14 @@ func (l *relayLoop) dropUnbonded() error {
 	return errors.Join(errs...)
 }
 
-// startSetUpdate asks the hub to compute new weights once stake has moved.
-func (l *relayLoop) startSetUpdate() error {
-	if l.v.Paused || !l.due("start set") {
+// startSetUpdate asks the hub to compute new weights once stake has moved, while
+// paused too: that's how stolen bridge keys get replaced.
+func (l *relayLoop) startSetUpdate(s relayView) error {
+	if !l.due("start set") {
 		return nil
+	}
+	if b := s.bnb; b != nil && s.bnbOf == l.v.Minter && (b.Next.ReadyAt != 0 || b.SetHash != l.v.ActiveHash) {
+		return nil // the last one is still on its way
 	}
 	needed, err := setsRead[bool](l.ctx, l.hub, "updateNeeded")
 	if err != nil {
@@ -292,10 +360,6 @@ func (l *relayLoop) startSetUpdate() error {
 
 // applyVotes puts passed votes into effect on SteemVM.
 func (l *relayLoop) applyVotes(s relayView) error {
-	pausedAt, err := hubRead[uint64](l.ctx, l.hub, "pausedAt")
-	if err != nil {
-		return err
-	}
 	var errs []error
 	for _, n := range sortedKeys(s.actions) {
 		a := s.actions[n]
@@ -312,9 +376,9 @@ func (l *relayLoop) applyVotes(s relayView) error {
 			if err != nil {
 				return err
 			}
-			if raise && ((!a.Carried && !l.fromRemote(s, a)) || pausedAt >= a.PassedAt) {
+			if raise && ((!a.Carried && !l.fromRemote(s, a)) || l.v.Paused || a.CreatedAt <= l.v.PausedAt) {
 				// The chain that pays out goes first, so nothing is locked for a transfer it
-				// would refuse: BNB for tokens from SteemVM. A pause cancels the raises before it.
+				// would refuse: BNB for tokens from SteemVM. A pause ends the raises before it.
 				continue
 			}
 		}
@@ -365,7 +429,8 @@ type job struct {
 	what   string
 	since  time.Time
 	fee    *big.Int // nil: open to every relayer
-	self   bool     // carrying its own approval
+	self   bool     // carrying its own approval or removal, if nobody else does
+	alone  int64    // self may start at once if BNB lists no more relayers than this: nobody else can
 	urgent bool     // a pause: every relayer sends it at once, a wasted fee is worth it
 	waits  bool     // an unpause: BNB refuses less than 90% until its wait is over
 	needed func(ctx context.Context, c *ethclient.Client) (bool, common.Address, error)
@@ -383,16 +448,17 @@ func (l *relayLoop) carry(me RelayerInfo, s relayView, alarmed bool) error {
 		return err
 	}
 	l.forget(jobs)
-	if len(jobs) == 0 {
-		return nil
-	}
-	if err := l.refreshBalances(); err != nil {
-		return err
-	}
 	var errs []error
+	ready := false
 	for _, j := range jobs {
 		if l.ctx.Err() != nil {
 			return nil
+		}
+		if !j.urgent && !j.self && !ready { // a pause waits for nothing
+			if err := l.refreshBalances(); err != nil {
+				return errors.Join(append(errs, err)...)
+			}
+			ready = true
 		}
 		if err := l.tryJob(me, j); err != nil {
 			if errors.Is(err, errNoSigs) {
@@ -417,11 +483,32 @@ func (l *relayLoop) carry(me RelayerInfo, s relayView, alarmed bool) error {
 // jobs lists everything that's ready for BNB, most urgent first.
 func (l *relayLoop) jobs(me RelayerInfo, s relayView, alarmed bool) ([]job, error) {
 	var pauses, sets, others, transfers []job
-	listed := me.Status == relayerListed
+	now := time.Now()
+	listed := l.cfg.Relayer && me.Status == relayerListed
 	for _, n := range sortedKeys(s.actions) {
 		a := s.actions[n]
-		if a.PassedAt == 0 || a.Carried || !remoteKind(a.Kind) {
+		if a.PassedAt == 0 || a.Carried || !remoteKind(a.Kind) || tooOldForRemote(a, now) {
 			continue
+		}
+		if a.Kind == KindPause {
+			if j := l.pauseJob(n, a, me); j != nil {
+				pauses = append(pauses, *j)
+			}
+			continue
+		}
+		own := a.Target == l.operator && ((a.Kind == KindAddRelayer && l.cfg.Relayer && me.Status == relayerPending) ||
+			(a.Kind == KindRemoveRelayer && me.Status == relayerLeaving))
+		if alarmed || (!listed && !own) {
+			continue
+		}
+		if (a.Kind == KindSetCap || a.Kind == KindSetDailyLimit) && (l.v.Paused || a.CreatedAt <= l.v.PausedAt) {
+			raise, err := l.raises(a)
+			if err != nil {
+				return nil, err
+			}
+			if raise {
+				continue // not while paused, and a pause ends the ones before it
+			}
 		}
 		if (a.Kind == KindSetCap || a.Kind == KindSetDailyLimit) && !a.Applied && l.fromRemote(s, a) {
 			continue // SteemVM pays these out, so it goes first
@@ -429,15 +516,7 @@ func (l *relayLoop) jobs(me RelayerInfo, s relayView, alarmed bool) ([]job, erro
 		if a.Kind == KindAddToken && l.v.Paused {
 			continue // BNB lists nothing while paused
 		}
-		own := a.Kind == KindAddRelayer && a.Target == l.operator
-		if !listed && !own {
-			continue
-		}
-		if a.Kind == KindPause {
-			pauses = append(pauses, l.actionJob(n, a, false))
-		} else if !alarmed {
-			others = append(others, l.actionJob(n, a, !listed))
-		}
+		others = append(others, l.actionJob(n, a, own))
 	}
 	if !listed || alarmed {
 		return append(pauses, others...), nil
@@ -447,7 +526,7 @@ func (l *relayLoop) jobs(me RelayerInfo, s relayView, alarmed bool) ([]job, erro
 		if a.PassedAt == 0 || (a.Kind != KindSetCap && a.Kind != KindSetDailyLimit && a.Kind != KindMigrate) {
 			continue
 		}
-		ready, err := l.readyAt(n)
+		ready, err := l.readyAt(a.nonce(n))
 		if err != nil {
 			return nil, err
 		}
@@ -455,7 +534,15 @@ func (l *relayLoop) jobs(me RelayerInfo, s relayView, alarmed bool) ([]job, erro
 			others = append(others, l.applyJob(n, a, ready))
 		}
 	}
-	if l.v.Pending.Nonce == l.v.Active.Nonce+1 && !l.v.Paused {
+	if s.bnb != nil && s.bnbOf == l.v.Minter && s.bnb.Next.ReadyAt != 0 {
+		j, err := l.applySetJob(s.bnb.Next)
+		if err != nil {
+			return nil, err
+		}
+		if j != nil {
+			sets = append(sets, *j)
+		}
+	} else if l.v.Pending.Nonce == l.v.Active.Nonce+1 {
 		j, err := l.setJob()
 		if err != nil {
 			return nil, err
@@ -557,11 +644,20 @@ func (l *relayLoop) setJob() (*job, error) {
 		key: "set " + l.v.PendingHash.Hex(), since: unix(at), what: fmt.Sprintf("validator set %d", next.Nonce),
 		needed: func(ctx context.Context, c *ethclient.Client) (bool, common.Address, error) {
 			n, err := read1[uint64](ctx, c, &minterABI, l.v.Minter, nil, "setNonce")
-			if err != nil || n < next.Nonce {
-				return n < next.Nonce, common.Address{}, err
+			if err != nil {
+				return false, common.Address{}, err
 			}
-			who, err := read1[common.Address](ctx, c, &minterABI, l.v.Minter, nil, "setCarrier")
-			return false, who, err
+			if n >= next.Nonce {
+				who, err := read1[common.Address](ctx, c, &minterABI, l.v.Minter, nil, "setCarrier")
+				return false, who, err
+			}
+			q, err := readNext(ctx, c, l.v.Minter)
+			if err != nil {
+				return false, common.Address{}, err
+			}
+			moved, err := read1[common.Address](ctx, c, &minterABI, l.v.Minter, nil, "migratedTo")
+			// One that waits already comes first, whichever it is.
+			return q.ReadyAt == 0 && moved == common.Address{}, q.Carrier, err
 		},
 		pack: func() ([]byte, error) {
 			sigs, err := l.signed(h, Threshold)
@@ -573,17 +669,73 @@ func (l *relayLoop) setJob() (*job, error) {
 	}, nil
 }
 
+func readNext(ctx context.Context, c *ethclient.Client, minter common.Address) (nextSet, error) {
+	out, err := read(ctx, c, &minterABI, minter, nil, "nextSet")
+	if err != nil {
+		return nextSet{}, err
+	}
+	return nextSet{out[0].([32]byte), out[1].(uint64), out[2].(uint64), out[3].(common.Address)}, nil
+}
+
+// applySetJob puts the validator set that waits on BNB into effect once its time
+// has come. One SteemVM never made is left alone.
+func (l *relayLoop) applySetJob(next nextSet) (*job, error) {
+	ready := unix(next.ReadyAt).Add(5 * time.Second)
+	if time.Now().Before(ready) {
+		return nil, nil
+	}
+	set, err := l.hub.Set(l.ctx, next.Hash)
+	if err != nil || set.Nonce == 0 {
+		return nil, err
+	}
+	return &job{
+		key: "apply set " + common.Hash(next.Hash).Hex(), since: ready, what: fmt.Sprintf("validator set %d after its wait", next.Nonce),
+		needed: func(ctx context.Context, c *ethclient.Client) (bool, common.Address, error) {
+			q, err := readNext(ctx, c, l.v.Minter)
+			return q.ReadyAt != 0 && q.Hash == next.Hash, common.Address{}, err
+		},
+		pack: func() ([]byte, error) { return minterABI.Pack("applySet") },
+	}, nil
+}
+
+// pauseJob carries a pause. Relayers do it at once. Any other key in the set BNB
+// holds may do it too and follows shortly after, in case no relayer is left.
+func (l *relayLoop) pauseJob(n uint64, a Action, me RelayerInfo) *job {
+	j := l.actionJob(n, a, false)
+	if me.Status != relayerListed {
+		if !l.v.canSign(l.hub.Self) {
+			return nil
+		}
+		others := 0
+		for _, info := range l.relayers {
+			if info.Status == relayerListed {
+				others++
+			}
+		}
+		if others > 0 {
+			place := min(indexOf(rank(l.v.Active.Signers, j.key), l.hub.Self), 3)
+			j.since = j.since.Add(l.cfg.Turn * time.Duration(1+place))
+		}
+	}
+	return &j
+}
+
 func (l *relayLoop) actionJob(n uint64, a Action, self bool) job {
 	since := unix(a.PassedAt)
+	alone := int64(0)
 	if self {
 		since = since.Add(selfCarryAfter)
+		if a.Kind == KindRemoveRelayer {
+			alone = 1 // itself
+		}
 	}
+	nonce := bigU(a.nonce(n))
 	return job{
-		key: fmt.Sprintf("action %s %d", l.v.Minter, n), since: since, self: self,
+		key: fmt.Sprintf("action %s %d", l.v.Minter, n), since: since, self: self, alone: alone,
 		urgent: a.Kind == KindPause, waits: a.Kind == KindUnpause,
 		what: fmt.Sprintf("action %d (%s)", n, KindName(a.Kind)),
 		needed: func(ctx context.Context, c *ethclient.Client) (bool, common.Address, error) {
-			out, err := read(ctx, c, &minterABI, l.v.Minter, nil, "carried", bigU(n))
+			out, err := read(ctx, c, &minterABI, l.v.Minter, nil, "carried", nonce)
 			if err != nil {
 				return false, common.Address{}, err
 			}
@@ -592,10 +744,22 @@ func (l *relayLoop) actionJob(n uint64, a Action, self bool) job {
 			}
 			// A newer action about the same thing makes this one obsolete.
 			last, err := read1[*big.Int](ctx, c, &minterABI, l.v.Minter, nil, "lastNonce", [32]byte(actionGroup(a.Kind, a.Target)))
-			if err != nil {
+			if err != nil || last.Cmp(nonce) >= 0 {
 				return false, common.Address{}, err
 			}
-			return last.Cmp(bigU(n)) < 0, common.Address{}, nil
+			switch a.Kind {
+			case KindPause: // over already
+				lifted, err := read1[*big.Int](ctx, c, &minterABI, l.v.Minter, nil, "lifted")
+				return err == nil && lifted.Cmp(nonce) < 0, common.Address{}, err
+			case KindUnpause: // nothing to lift, or a newer pause
+				paused, err := read1[bool](ctx, c, &minterABI, l.v.Minter, nil, "paused")
+				if err != nil || !paused {
+					return false, common.Address{}, err
+				}
+				pause, err := read1[*big.Int](ctx, c, &minterABI, l.v.Minter, nil, "lastPause")
+				return err == nil && pause.Cmp(a.Value) <= 0, common.Address{}, err
+			}
+			return true, common.Address{}, nil
 		},
 		pack: func() ([]byte, error) {
 			need := Threshold
@@ -605,30 +769,30 @@ func (l *relayLoop) actionJob(n uint64, a Action, self bool) job {
 			case KindUnpause:
 				need = TotalWeight // all there are: 9000 skips the wait
 			}
-			sigs, err := l.signed(HashAction(bigU(n), a.Kind, a.Target, a.Value), need)
+			sigs, err := l.signed(a.hash(n), need)
 			if err != nil {
 				return nil, err
 			}
 			set := l.set.set()
 			switch a.Kind {
 			case KindPause:
-				return minterABI.Pack("pause", bigU(n), set, sigs)
+				return minterABI.Pack("pause", nonce, set, sigs)
 			case KindUnpause:
-				return minterABI.Pack("unpause", bigU(n), set, sigs)
+				return minterABI.Pack("unpause", nonce, a.Value, set, sigs)
 			case KindAddRelayer:
-				return minterABI.Pack("addRelayer", bigU(n), a.Target, set, sigs)
+				return minterABI.Pack("addRelayer", nonce, a.Target, set, sigs)
 			case KindRemoveRelayer:
-				return minterABI.Pack("removeRelayer", bigU(n), a.Target, set, sigs)
+				return minterABI.Pack("removeRelayer", nonce, a.Target, set, sigs)
 			case KindMigrate:
-				return minterABI.Pack("migrate", bigU(n), a.Target, set, sigs)
+				return minterABI.Pack("migrate", nonce, a.Target, set, sigs)
 			case KindAddToken:
 				t, err := l.hub.TokenInfo(l.ctx, targetAsset(a.Target))
 				if err != nil {
 					return nil, err
 				}
-				return minterABI.Pack("addToken", bigU(n), targetAsset(a.Target), t, set, sigs)
+				return minterABI.Pack("addToken", nonce, targetAsset(a.Target), t, set, sigs)
 			}
-			return minterABI.Pack("queueSetting", bigU(n), a.Kind, a.Target, a.Value, set, sigs)
+			return minterABI.Pack("queueSetting", nonce, a.Kind, a.Target, a.Value, set, sigs)
 		},
 	}
 }
@@ -640,14 +804,14 @@ type queueEntry struct {
 }
 
 // readyAt reads that from two providers. It hardly ever changes, so it's cached.
-func (l *relayLoop) readyAt(n uint64) (time.Time, error) {
-	key := fmt.Sprintf("%s %d", l.v.Minter, n)
+func (l *relayLoop) readyAt(nonce uint64) (time.Time, error) {
+	key := fmt.Sprintf("%s %d", l.v.Minter, nonce)
 	e, ok := l.queue[key]
 	if ok && (time.Since(e.readAt) < time.Minute || (!e.ready.IsZero() && time.Now().Before(e.ready))) {
 		return e.ready, nil
 	}
 	got, _, err := onTwo(l.ctx, l.remote, func(ctx context.Context, c *ethclient.Client) (uint64, error) {
-		out, err := read(ctx, c, &minterABI, l.v.Minter, nil, "queued", bigU(n))
+		out, err := read(ctx, c, &minterABI, l.v.Minter, nil, "queued", bigU(nonce))
 		if err != nil {
 			return 0, err
 		}
@@ -673,25 +837,26 @@ func (l *relayLoop) readyAt(n uint64) (time.Time, error) {
 
 // applyJob finishes a raise or migration once its wait on BNB is over.
 func (l *relayLoop) applyJob(n uint64, a Action, ready time.Time) job {
+	nonce := bigU(a.nonce(n))
 	return job{
 		key: fmt.Sprintf("apply %s %d", l.v.Minter, n), since: ready,
 		what: fmt.Sprintf("action %d (%s) after its wait", n, KindName(a.Kind)),
 		needed: func(ctx context.Context, c *ethclient.Client) (bool, common.Address, error) {
-			out, err := read(ctx, c, &minterABI, l.v.Minter, nil, "queued", bigU(n))
-			if err != nil {
+			out, err := read(ctx, c, &minterABI, l.v.Minter, nil, "queued", nonce)
+			if err != nil || out[3].(uint64) == 0 {
 				return false, common.Address{}, err
 			}
-			return out[3].(uint64) != 0, common.Address{}, nil
+			// A newer vote about the same thing stopped it, such as a cancelled migration.
+			last, err := read1[*big.Int](ctx, c, &minterABI, l.v.Minter, nil, "lastNonce", [32]byte(actionGroup(a.Kind, a.Target)))
+			return err == nil && last.Cmp(nonce) == 0, common.Address{}, err
 		},
-		pack: func() ([]byte, error) { return minterABI.Pack("applySetting", bigU(n)) },
+		pack: func() ([]byte, error) { return minterABI.Pack("applySetting", nonce) },
 	}
 }
 
 // actionGroup mirrors BridgeMinter._group.
 func actionGroup(kind uint8, target common.Address) common.Hash {
 	switch kind {
-	case KindUnpause:
-		kind = KindPause
 	case KindRemoveRelayer:
 		kind = KindAddRelayer
 	case KindMigrate:
@@ -736,7 +901,9 @@ func (l *relayLoop) tryJob(me RelayerInfo, j job) error {
 	if it.seen != (common.Address{}) {
 		// Already on BNB: only watch that its block isn't dropped, until SteemVM knows.
 	} else if j.urgent {
-		// No turns.
+		if time.Now().Before(it.start) { // no turns, but relayers come first
+			return nil
+		}
 	} else if !j.self {
 		var who common.Address
 		who, left = turn(rankFirst(l.eligible(j.fee), j.key, it.first), it.start, time.Now(), l.cfg.Turn)
@@ -747,8 +914,9 @@ func (l *relayLoop) tryJob(me RelayerInfo, j job) error {
 		n, _, err := onTwo(l.ctx, l.remote, func(ctx context.Context, c *ethclient.Client) (*big.Int, error) {
 			return read1[*big.Int](ctx, c, &minterABI, l.v.Minter, nil, "relayerCount")
 		})
-		if err != nil || n[0].Sign() != 0 || n[1].Sign() != 0 {
-			return err // a listed relayer goes first
+		alone := big.NewInt(j.alone)
+		if err != nil || n[0].Cmp(alone) > 0 || n[1].Cmp(alone) > 0 {
+			return err // another relayer goes first
 		}
 	}
 
@@ -758,14 +926,22 @@ func (l *relayLoop) tryJob(me RelayerInfo, j job) error {
 		needed bool
 		who    common.Address
 	}
-	got, _, err := onTwo(l.ctx, l.remote, func(ctx context.Context, c *ethclient.Client) (answer, error) {
+	// A pause is different: one of them, true or false, may not hold it back.
+	ask := func(ctx context.Context, c *ethclient.Client) (answer, error) {
 		n, who, err := j.needed(ctx, c)
 		return answer{n, who}, err
-	})
+	}
+	got, err := onTwoOrOne(l.ctx, l.remote, j.urgent, ask)
 	if err != nil {
 		return err
 	}
-	if !got[0].needed || !got[1].needed {
+	yes := 0
+	for _, g := range got {
+		if g.needed {
+			yes++
+		}
+	}
+	if yes == 0 || (yes < len(got) && !j.urgent) {
 		for _, g := range got {
 			if g.who != (common.Address{}) {
 				it.seen = g.who
@@ -783,14 +959,14 @@ func (l *relayLoop) tryJob(me RelayerInfo, j job) error {
 		l.log.Info("bridge relayer: a block with "+j.what+" was dropped", "goes_first", it.first)
 		return nil
 	}
-	if err := l.refreshSet(); err != nil {
+	if err := l.refreshSet(j.urgent); err != nil {
 		return err
 	}
 	data, err := j.pack()
 	if err != nil {
 		return err
 	}
-	mined, err := l.sendRemote(data, left-l.cfg.Turn/6)
+	mined, err := l.sendJob(me, j, data, left-l.cfg.Turn/6)
 	if mined {
 		it.seen = l.operator
 		delete(l.wait, j.key)
@@ -850,8 +1026,8 @@ func (l *relayLoop) refreshBalances() error {
 }
 
 // refreshSet loads the validator set BNB holds right now.
-func (l *relayLoop) refreshSet() error {
-	got, _, err := onTwo(l.ctx, l.remote, func(ctx context.Context, c *ethclient.Client) (common.Hash, error) {
+func (l *relayLoop) refreshSet(urgent bool) error {
+	got, err := onTwoOrOne(l.ctx, l.remote, urgent, func(ctx context.Context, c *ethclient.Client) (common.Hash, error) {
 		h, err := read1[[32]byte](ctx, c, &minterABI, l.v.Minter, nil, "setHash")
 		return h, err
 	})
@@ -876,12 +1052,73 @@ func (l *relayLoop) refreshSet() error {
 	return nil
 }
 
-// sendRemote simulates and sends one transaction with the operator key, raises
-// its gas price if it isn't mined halfway, and waits until time runs out. Nonces
-// are always the next unmined one, so a stuck transaction gets replaced.
-func (l *relayLoop) sendRemote(data []byte, wait time.Duration) (bool, error) {
-	to := l.v.Minter
-	call := ethereum.CallMsg{From: l.operator, To: &to, Data: data}
+// sendJob sends with the operator key, which is the relayer. A pause goes out with
+// the bridge key instead if this validator is no relayer, or none BNB knows any
+// more: whoever steals 75% of the keys could empty BNB's relayer list first.
+func (l *relayLoop) sendJob(me RelayerInfo, j job, data []byte, wait time.Duration) (bool, error) {
+	x := remoteTx{key: l.cfg.OperatorKey, to: l.v.Minter, data: data, free: j.urgent}
+	if !j.urgent || me.Status == relayerListed {
+		mined, err := l.sendRemote(x, wait)
+		if !j.urgent || !isRevert(err, "OnlyRelayer") {
+			return mined, err
+		}
+	}
+	if l.set.weightOf(l.hub.Self) == 0 {
+		return false, errors.New("this validator's bridge key isn't in the set BNB holds")
+	}
+	x.key = l.cfg.BridgeKey
+	if err := l.fuel(x, wait); err != nil {
+		return false, err
+	}
+	return l.sendRemote(x, wait)
+}
+
+// fuel gives the bridge key enough of BNB's gas coin for one transaction, from the
+// operator address. Normally the bridge key only sends on SteemVM.
+func (l *relayLoop) fuel(x remoteTx, wait time.Duration) error {
+	have, err := onTwoOrOne(l.ctx, l.remote, true, func(ctx context.Context, c *ethclient.Client) (*big.Int, error) {
+		return c.BalanceAt(ctx, l.hub.Self, nil)
+	})
+	if err != nil {
+		return err
+	}
+	got, _, err := onN(l.ctx, l.remote, 1, func(ctx context.Context, c *ethclient.Client) (*big.Int, error) { return c.SuggestGasPrice(ctx) })
+	if err != nil {
+		return err
+	}
+	need := new(big.Int).Mul(got[0], big.NewInt(2*pauseGas))
+	if have[0].Cmp(need) >= 0 && have[len(have)-1].Cmp(need) >= 0 {
+		return nil
+	}
+	// Don't move coins for something BNB would refuse.
+	if _, err := l.remote.CallContract(l.ctx, ethereum.CallMsg{From: l.hub.Self, To: &x.to, Data: x.data}, nil); err != nil {
+		return fmt.Errorf("simulation: %w", err)
+	}
+	l.log.Info("bridge: moving gas money to the bridge key to carry a pause", "amount", Units(need))
+	if _, err := l.sendRemote(remoteTx{key: l.cfg.OperatorKey, to: l.hub.Self, value: need, free: true}, wait); err != nil {
+		return fmt.Errorf("the bridge key %s needs %s for gas to carry a pause, and the operator address couldn't send it: %w", l.hub.Self, Units(need), err)
+	}
+	return nil
+}
+
+// pauseGas is more than a pause ever needs, with 100 validators signing.
+const pauseGas = 1_500_000
+
+// remoteTx is one transaction for BNB.
+type remoteTx struct {
+	key   *ecdsa.PrivateKey
+	to    common.Address
+	value *big.Int
+	data  []byte
+	free  bool // not limited by the daily budget
+}
+
+// sendRemote simulates and sends one transaction, raises its gas price if it isn't
+// mined halfway, and waits until time runs out. Nonces are always the next unmined
+// one, so a stuck transaction gets replaced.
+func (l *relayLoop) sendRemote(x remoteTx, wait time.Duration) (bool, error) {
+	to, from := x.to, crypto.PubkeyToAddress(x.key.PublicKey)
+	call := ethereum.CallMsg{From: from, To: &to, Data: x.data, Value: x.value}
 	if _, err := l.remote.CallContract(l.ctx, call, nil); err != nil {
 		return false, fmt.Errorf("simulation: %w", err)
 	}
@@ -889,10 +1126,10 @@ func (l *relayLoop) sendRemote(data []byte, wait time.Duration) (bool, error) {
 		nonce, gas uint64
 		price      *big.Int
 	}
-	got, _, err := onTwo(l.ctx, l.remote, func(ctx context.Context, c *ethclient.Client) (info, error) {
+	got, err := onTwoOrOne(l.ctx, l.remote, x.free, func(ctx context.Context, c *ethclient.Client) (info, error) {
 		var i info
 		var err error
-		if i.nonce, err = c.NonceAt(ctx, l.operator, nil); err != nil {
+		if i.nonce, err = c.NonceAt(ctx, from, nil); err != nil {
 			return i, err
 		}
 		if i.price, err = c.SuggestGasPrice(ctx); err != nil {
@@ -907,35 +1144,36 @@ func (l *relayLoop) sendRemote(data []byte, wait time.Duration) (bool, error) {
 	if err != nil {
 		return false, err
 	}
-	nonce, gas, price := max(got[0].nonce, got[1].nonce), max(got[0].gas, got[1].gas), got[0].price
-	if got[1].price.Cmp(price) > 0 {
-		price = got[1].price
+	a, b := got[0], got[len(got)-1]
+	nonce, gas, price := max(a.nonce, b.nonce), max(a.gas, b.gas), a.price
+	if b.price.Cmp(price) > 0 {
+		price = b.price
 	}
 	gas += gas / 4
 	price = percent(price, 115)
-	if l.lastPrice != nil && nonce == l.lastNonce { // replaces one that never got mined
-		if bump := percent(l.lastPrice, 125); bump.Cmp(price) > 0 {
+	if last := l.last[from]; last.price != nil && nonce == last.nonce { // replaces one that never got mined
+		if bump := percent(last.price, 125); bump.Cmp(price) > 0 {
 			price = bump
 		}
 	}
 	start := time.Now()
 	var hashes []common.Hash
 	send := func() error {
-		if !l.store.allowed(new(big.Int).Mul(price, bigU(gas)), l.cfg.RelayerMaxCost) {
+		if !x.free && !l.store.allowed(new(big.Int).Mul(price, bigU(gas)), l.cfg.RelayerMaxCost) {
 			return errBudget
 		}
-		tx, err := types.SignNewTx(l.cfg.OperatorKey, types.LatestSignerForChainID(bigU(l.hub.RemoteChainID)),
-			&types.LegacyTx{Nonce: nonce, GasPrice: price, Gas: gas, To: &to, Data: data})
+		tx, err := types.SignNewTx(x.key, types.LatestSignerForChainID(bigU(l.hub.RemoteChainID)),
+			&types.LegacyTx{Nonce: nonce, GasPrice: price, Gas: gas, To: &to, Data: x.data, Value: x.value})
 		if err != nil {
 			return err
 		}
 		if err := l.remote.Send(l.ctx, tx); err != nil {
 			if strings.Contains(err.Error(), "underpriced") { // one from before a restart is stuck
-				l.lastNonce, l.lastPrice = nonce, percent(price, 150)
+				l.last[from] = lastTx{nonce, percent(price, 150)}
 			}
 			return err
 		}
-		l.lastNonce, l.lastPrice = nonce, price
+		l.last[from] = lastTx{nonce, price}
 		hashes = append(hashes, tx.Hash())
 		return nil
 	}
@@ -956,10 +1194,12 @@ func (l *relayLoop) sendRemote(data []byte, wait time.Duration) (bool, error) {
 			if r.EffectiveGasPrice != nil {
 				cost.Mul(r.EffectiveGasPrice, bigU(r.GasUsed))
 			}
-			if err := l.store.spend(cost); err != nil {
-				return true, err
+			if !x.free {
+				if err := l.store.spend(cost); err != nil {
+					return true, err
+				}
 			}
-			l.lastPrice = nil
+			delete(l.last, from)
 			if r.Status != types.ReceiptStatusSuccessful {
 				return false, fmt.Errorf("transaction %s failed", h)
 			}

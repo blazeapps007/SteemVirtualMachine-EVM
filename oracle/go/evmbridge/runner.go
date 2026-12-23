@@ -50,7 +50,13 @@ func DefaultTurn(chainID uint64) time.Duration {
 	return 20 * time.Second
 }
 
-const batchSize = 10
+const (
+	batchSize  = 10
+	maxBatches = 3 // per pass
+	// While more than this many transfers are open, their fees are read less often.
+	manyOpen   = 300
+	slowReread = 30 * time.Second
+)
 
 // Runner does one validator's bridge duties.
 type Runner struct {
@@ -77,7 +83,11 @@ type Runner struct {
 	logMu  sync.Mutex
 	logged map[string]time.Time
 
-	suspect int // health checks failed in a row
+	age        time.Duration // of the own node's newest block
+	withdrawAt time.Time     // when all open transfers were last read
+	actionsAt  time.Time     // and all open votes
+	suspects   suspicions
+	lost       map[string]int // payouts that failed on chain
 
 	relayMu sync.Mutex
 	relay   relayView
@@ -88,6 +98,7 @@ type Runner struct {
 type track struct {
 	minter  common.Address
 	cur     cursors
+	doubt   map[uint64]Delivery // seen on BNB and not yet found among SteemVM's requests, by id
 	returns map[uint64]Return
 	deliver map[uint64]Delivery
 	last    *agreed
@@ -129,7 +140,7 @@ func New(ctx context.Context, cfg Config, log Logger) (*Runner, error) {
 		remote:         NewRemote(hub.RemoteChainID, hub.Self),
 		nextWithdrawal: max(1, st.s.Withdrawal), openWithdraw: map[uint64]Withdrawal{},
 		nextAction: max(1, st.s.Action), openActions: map[uint64]Action{},
-		done: map[string]common.Hash{}, retry: map[string]backoff{}, logged: map[string]time.Time{},
+		done: map[string]common.Hash{}, retry: map[string]backoff{}, suspects: suspicions{}, lost: map[string]int{}, logged: map[string]time.Time{},
 	}
 	return r, nil
 }
@@ -203,6 +214,9 @@ func (r *Runner) pass(ctx context.Context, remoteAt *time.Time) error {
 	if v.Retired {
 		return errors.New("the hub is retired")
 	}
+	if r.age, err = r.hub.Age(ctx); err != nil {
+		return err
+	}
 	step := func(name string, f func(context.Context) error) {
 		if ctx.Err() != nil {
 			return
@@ -211,28 +225,40 @@ func (r *Runner) pass(ctx context.Context, remoteAt *time.Time) error {
 			r.logEvery("step "+name, 30*time.Second, "bridge: "+name+" failed", err)
 		}
 	}
+	remoteDue := time.Since(*remoteAt) >= r.cfg.RemoteInterval
+	if v.started() && r.store.alarm() != "" { // pausing comes before everything else
+		step("reading actions", r.readActions)
+		step("voting to pause", r.votePause)
+		if remoteDue {
+			*remoteAt = time.Now()
+			step("reading BNB", r.readBNB)
+		}
+		return nil
+	}
+	if r.age > nodeTooOld {
+		return fmt.Errorf("this validator's node is %s behind (or this machine's clock is wrong): waiting", r.age.Round(time.Second))
+	}
 	step("registering the bridge key", r.ensureRegistered)
 	if !v.started() {
 		return nil
 	}
-	remoteDue := time.Since(*remoteAt) >= r.cfg.RemoteInterval
 	if remoteDue {
 		*remoteAt = time.Now()
 		step("reading BNB", r.readBNB)
 	}
-	step("reading transfers", r.readWithdrawals)
 	step("reading actions", r.readActions)
 	if r.store.alarm() != "" {
 		step("voting to pause", r.votePause)
 		return nil
 	}
+	step("reading transfers", r.readWithdrawals)
 	if !v.canSign(r.hub.Self) {
 		r.logEvery("member", 10*time.Minute, "bridge idle", fmt.Errorf("bridge key %s isn't in the validator set yet; it joins with the next set update", r.hub.Self))
 		return nil
 	}
-	step("signing transfers", r.signWithdrawals)
 	step("signing a set update", r.signSet)
 	step("signing actions", r.signActions)
+	step("signing transfers", r.signWithdrawals)
 	if remoteDue {
 		step("confirming a set update", r.confirmSet)
 		step("confirming returns", r.confirmReturns)
@@ -283,26 +309,34 @@ func (r *Runner) ensureRegistered(ctx context.Context) error {
 // ---------------------------------------------------------------- SteemVM side
 
 func (r *Runner) readWithdrawals(ctx context.Context) error {
-	for ; r.nextWithdrawal <= r.view.LastID; r.nextWithdrawal++ {
-		w, err := r.hub.Withdrawal(ctx, r.nextWithdrawal)
-		if err != nil {
-			return err
-		}
-		if !w.Delivered && w.Amount.Sign() > 0 {
-			r.openWithdraw[r.nextWithdrawal] = w
-		}
-	}
 	// Fees change and deliveries get confirmed: refresh what's still open.
-	for _, id := range sortedKeys(r.openWithdraw) {
-		w, err := r.hub.Withdrawal(ctx, id)
+	if len(r.openWithdraw) <= manyOpen || time.Since(r.withdrawAt) > slowReread {
+		ids := sortedKeys(r.openWithdraw)
+		list, err := r.hub.Withdrawals(ctx, ids)
 		if err != nil {
 			return err
 		}
-		if w.Delivered {
-			delete(r.openWithdraw, id)
-			continue
+		for i, w := range list {
+			if w.Delivered {
+				delete(r.openWithdraw, ids[i])
+			} else {
+				r.openWithdraw[ids[i]] = w
+			}
 		}
-		r.openWithdraw[id] = w
+		r.withdrawAt = time.Now()
+	}
+	for r.nextWithdrawal <= r.view.LastID {
+		ids := upTo(r.nextWithdrawal, min(r.view.LastID, r.nextWithdrawal+manyOpen-1))
+		list, err := r.hub.Withdrawals(ctx, ids)
+		if err != nil {
+			return err
+		}
+		for i, w := range list {
+			if !w.Delivered && w.Amount.Sign() > 0 {
+				r.openWithdraw[ids[i]] = w
+			}
+		}
+		r.nextWithdrawal += uint64(len(ids))
 	}
 	r.shareWithdrawals()
 	return nil
@@ -312,6 +346,7 @@ func (r *Runner) signWithdrawals(ctx context.Context) error {
 	var ids []*big.Int
 	var sigs []Sig
 	var keys []string
+	batches := 0
 	flush := func() error {
 		if len(ids) == 0 {
 			return nil
@@ -355,6 +390,9 @@ func (r *Runner) signWithdrawals(ctx context.Context) error {
 			if err := flush(); err != nil {
 				return err
 			}
+			if batches++; batches == maxBatches {
+				return nil // the other duties need their turn
+			}
 		}
 	}
 	return flush()
@@ -364,7 +402,7 @@ func (r *Runner) signWithdrawals(ctx context.Context) error {
 // live stake.
 func (r *Runner) signSet(ctx context.Context) error {
 	v := r.view
-	key := "set " + v.PendingHash.Hex()
+	key := "set " + v.Minter.Hex() + v.PendingHash.Hex() // after a migration it needs a new signature
 	if v.PendingHash == (common.Hash{}) || v.Pending.Nonce != v.Active.Nonce+1 || !r.todo(key) {
 		return nil
 	}
@@ -381,74 +419,53 @@ func (r *Runner) signSet(ctx context.Context) error {
 }
 
 func (r *Runner) checkSet(ctx context.Context, s SetData) error {
-	stakes, err := r.hub.StakesAt(ctx, bigU(s.Height))
-	exact := err == nil
-	if err != nil { // the node may not keep state that old: compare with now
-		if stakes, err = r.hub.StakesAt(ctx, nil); err != nil {
-			return err
+	var errs []error
+	// The state before and after the block it was made in, and as it is now: the node
+	// may not keep state that old.
+	for _, at := range []*big.Int{bigU(s.Height), bigU(s.Height - 1), nil} {
+		stakes, err := r.hub.StakesAt(ctx, at)
+		if err == nil {
+			err = checkWeights(s, stakes)
 		}
-	}
-	signers, weights, err := Weights(stakes)
-	if err != nil {
-		return err
-	}
-	if len(signers) != len(s.Signers) {
-		return fmt.Errorf("it has %d members, I count %d", len(s.Signers), len(signers))
-	}
-	for i := range signers {
-		diff := int(weights[i]) - int(s.Weights[i])
-		if signers[i] != s.Signers[i] || (exact && diff != 0) || diff > WeightTolerance || diff < -WeightTolerance {
-			return fmt.Errorf("member %d is %s with %d, I compute %s with %d", i, s.Signers[i], s.Weights[i], signers[i], weights[i])
+		if err == nil {
+			return nil
 		}
+		errs = append(errs, err)
 	}
-	return nil
+	return errs[len(errs)-1]
 }
 
 func (r *Runner) readActions(ctx context.Context) error {
-	for ; r.nextAction <= r.view.Actions; r.nextAction++ {
-		a, err := r.hub.Action(ctx, r.nextAction)
-		if err != nil {
-			return err
-		}
-		if !finished(a) {
-			r.openActions[r.nextAction] = a
+	all := time.Since(r.actionsAt) > slowReread
+	var ns []uint64
+	for _, n := range sortedKeys(r.openActions) {
+		if all || interesting(r.openActions[n]) {
+			ns = append(ns, n)
 		}
 	}
-	for _, n := range sortedKeys(r.openActions) {
-		a, err := r.hub.Action(ctx, n)
+	if all {
+		r.actionsAt = time.Now()
+	}
+	for r.nextAction <= r.view.Actions || len(ns) > 0 {
+		if len(ns) == 0 {
+			ns = upTo(r.nextAction, min(r.view.Actions, r.nextAction+manyOpen-1))
+		}
+		list, err := r.hub.ActionList(ctx, ns)
 		if err != nil {
 			return err
 		}
-		if finished(a) {
-			delete(r.openActions, n)
-			continue
+		for i, a := range list {
+			if finished(a) {
+				delete(r.openActions, ns[i])
+			} else {
+				r.openActions[ns[i]] = a
+			}
+			r.nextAction = max(r.nextAction, ns[i]+1)
 		}
-		r.openActions[n] = a
+		ns = nil
 	}
 	r.shareActions()
 	return nil
-}
-
-// actionLifetime mirrors the hub: votes must reach their threshold within it.
-const actionLifetime = 7 * 24 * time.Hour
-
-func finished(a Action) bool {
-	if a.PassedAt == 0 {
-		return time.Since(unix(a.CreatedAt)) > actionLifetime
-	}
-	age := time.Since(unix(a.PassedAt))
-	if age > 30*24*time.Hour { // e.g. replaced by a newer one and never carried
-		return true
-	}
-	switch a.Kind {
-	case KindPause, KindAddRelayer, KindRemoveRelayer, KindMigrate, KindAddToken:
-		return a.Carried
-	case KindUnpause, KindSetMinAmount, KindSetTokenOpen:
-		return a.Carried && a.Applied
-	case KindSetCap, KindSetDailyLimit: // a raise still has to be finished on BNB after its wait
-		return a.Carried && a.Applied && age > 8*24*time.Hour
-	}
-	return a.Applied
 }
 
 func unix(t uint64) time.Time { return time.Unix(int64(t), 0) } //nolint:gosec // block times fit
@@ -459,8 +476,11 @@ func (r *Runner) signActions(ctx context.Context) error {
 	for _, n := range sortedKeys(r.openActions) {
 		a := r.openActions[n]
 		key := fmt.Sprintf("action %s %d", r.view.Minter, n)
-		if a.PassedAt != 0 || (a.Kind != KindAddRelayer && a.Kind != KindRemoveRelayer) || !r.todo(key) {
+		if a.Carried || (a.Kind != KindAddRelayer && a.Kind != KindRemoveRelayer) || !r.todo(key) {
 			continue
+		}
+		if a.PassedAt != 0 && time.Since(unix(a.PassedAt)) < selfCarryAfter {
+			continue // enough signatures, unless BNB still holds another set and nobody could carry it
 		}
 		if err := r.checkRelayerAction(ctx, n, a); err != nil {
 			r.fail(key, 30*time.Second)
@@ -480,7 +500,7 @@ func (r *Runner) checkRelayerAction(ctx context.Context, n uint64, a Action) err
 		return err
 	}
 	info := relayers[a.Target]
-	if info.OpenNonce == nil || info.OpenNonce.Uint64() != n {
+	if info.OpenVote == nil || info.OpenVote.Uint64() != n {
 		return errors.New("a newer request replaced it")
 	}
 	bonded, err := setsRead[bool](ctx, r.hub, "bonded", a.Target)
@@ -508,16 +528,63 @@ func (r *Runner) checkRelayerAction(ctx context.Context, n uint64, a Action) err
 }
 
 func (r *Runner) signAction(ctx context.Context, n uint64, a Action) error {
-	return SignAction(ctx, r.hub, r.cfg.BridgeKey, r.view.Domain, n, a.Kind, a.Target, a.Value)
+	return SignAction(ctx, r.hub, r.cfg.BridgeKey, r.view.Domain, n, a)
 }
 
-// SignAction signs an action and stores the signature, which is also the vote.
-func SignAction(ctx context.Context, h *Hub, key *ecdsa.PrivateKey, domain common.Hash, n uint64, kind uint8, target common.Address, value *big.Int) error {
-	sig, err := SignDigest(key, Digest(domain, HashAction(bigU(n), kind, target, value)))
+// SignAction signs a proposed action and stores the signature, which is also
+// the vote. a must be what the hub holds as action n.
+func SignAction(ctx context.Context, h *Hub, key *ecdsa.PrivateKey, domain common.Hash, n uint64, a Action) error {
+	sig, err := SignDigest(key, Digest(domain, a.hash(n)))
 	if err != nil {
 		return err
 	}
-	return h.Send(ctx, &hubABI, h.Addr, "signAction", bigU(n), kind, target, value, sig)
+	return h.Send(ctx, &hubABI, h.Addr, "signAction", bigU(n), sig)
+}
+
+// openVote finds the vote about a change that still collects signatures or
+// waits to take effect.
+func openVote(ctx context.Context, h *Hub, count uint64, kind uint8, target common.Address, value *big.Int) (uint64, Action, error) {
+	ns := upTo(max(1, count-min(count, 1000)), count)
+	list, err := h.ActionList(ctx, ns)
+	if err != nil {
+		return 0, Action{}, err
+	}
+	for i := len(list) - 1; i >= 0; i-- {
+		a := list[i]
+		if a.Kind != kind || a.Target != target || a.Value.Cmp(value) != 0 || finished(a) {
+			continue
+		}
+		open, err := votesRead[bool](ctx, h, "isOpen", bigU(ns[i]))
+		if err != nil || open {
+			return ns[i], a, err
+		}
+	}
+	return 0, Action{}, nil
+}
+
+// Vote signs the open vote about a change, or proposes it first.
+func Vote(ctx context.Context, h *Hub, key *ecdsa.PrivateKey, v *View, kind uint8, target common.Address, value *big.Int) (uint64, Action, error) {
+	n, a, err := openVote(ctx, h, v.Actions, kind, target, value)
+	if err != nil {
+		return 0, a, err
+	}
+	if n == 0 {
+		// Somebody else may propose the same at this moment; then theirs is signed.
+		if err := h.Send(ctx, &votesABI, h.Votes, "propose", kind, target, value); err != nil && !isRevert(err, "AlreadyDone") {
+			return 0, a, err
+		}
+		count, err := votesRead[*big.Int](ctx, h, "count")
+		if err != nil {
+			return 0, a, err
+		}
+		if n, a, err = openVote(ctx, h, count.Uint64(), kind, target, value); err != nil {
+			return 0, a, err
+		}
+		if n == 0 {
+			return 0, a, errors.New("the vote was proposed but isn't open")
+		}
+	}
+	return n, a, SignAction(ctx, h, key, v.Domain, n, a)
 }
 
 // -------------------------------------------------------------------- BNB side
@@ -530,7 +597,7 @@ func (r *Runner) trackFor(minter common.Address) *track {
 	}
 	c := r.store.s.Minters[minter.Hex()]
 	t := &track{minter: minter, cur: cursors{Return: max(1, c.Return), Delivery: c.Delivery},
-		returns: map[uint64]Return{}, deliver: map[uint64]Delivery{}}
+		returns: map[uint64]Return{}, deliver: map[uint64]Delivery{}, doubt: map[uint64]Delivery{}}
 	r.tracks = append(r.tracks, t)
 	return t
 }
@@ -546,8 +613,8 @@ func (r *Runner) readBNB(ctx context.Context) error {
 		}
 		var want []uint64
 		for n, a := range r.openActions {
-			if remoteKind(a.Kind) && a.PassedAt != 0 {
-				want = append(want, n)
+			if remoteKind(a.Kind) && a.PassedAt != 0 && !a.Carried {
+				want = append(want, a.nonce(n))
 			}
 		}
 		sort.Slice(want, func(i, j int) bool { return want[i] < want[j] })
@@ -560,11 +627,14 @@ func (r *Runner) readBNB(ctx context.Context) error {
 			continue
 		}
 		t.last, t.lastAt = a, time.Now()
+		if current {
+			r.shareBNB(t.minter, a.view())
+		}
 		if prev := a.States[0].Previous; prev != (common.Address{}) && prev == a.States[1].Previous {
 			r.trackFor(prev)
 		}
 		if current && r.store.alarm() == "" {
-			if err := r.checkHealth(ctx, a); err != nil {
+			if err := r.checkHealth(ctx, t, a); err != nil {
 				errs = append(errs, err)
 			}
 			if r.store.alarm() != "" {
@@ -584,29 +654,36 @@ func (r *Runner) readBNB(ctx context.Context) error {
 }
 
 // checkHealth compares both chains. More wrapped tokens than are locked on the
-// token's home chain, or a delivery nobody asked for, means someone else signs with our keys or a
-// contract is broken: stop signing at once and vote to pause.
-func (r *Runner) checkHealth(ctx context.Context, a *agreed) error {
+// token's home chain, a delivery nobody asked for, or a validator set or an
+// unpause SteemVM doesn't know means someone else signs with our keys or a
+// contract is broken: stop signing at once and vote to pause. A single reading
+// proves nothing: this node may be behind, or a payout lands between two reads.
+func (r *Runner) checkHealth(ctx context.Context, t *track, a *agreed) error {
 	for _, d := range a.Recent {
-		id := d.Id.Uint64()
-		var w Withdrawal
-		last, err := custodyRead[*big.Int](ctx, r.hub, "lastId") // newer than the BNB read
-		if err != nil {
-			return err
+		if !d.Id.IsUint64() {
+			return r.alarm(r.unasked(ctx, d)) // there can't be such an id
 		}
-		if d.Id.IsUint64() && d.Id.Cmp(last) <= 0 {
-			if w, err = r.hub.Withdrawal(ctx, id); err != nil {
-				return err
-			}
-		}
-		if w.Amount == nil || w.Asset != d.Asset || w.To != d.To || w.Amount.Cmp(d.Amount) != 0 {
-			return r.alarm(fmt.Sprintf("BNB delivered %s to %s as transfer %s, which SteemVM never requested",
-				r.hub.Amount(ctx, d.Asset, d.Amount), d.To, d.Id))
+		t.doubt[d.Id.Uint64()] = d
+	}
+	if r.age > nodeNotSecure {
+		return nil // it may not know yet what BNB already has
+	}
+	problems := map[string]string{}
+	ids := sortedKeys(t.doubt)
+	list, err := r.hub.Withdrawals(ctx, ids) // newer than the BNB read
+	if err != nil {
+		return err
+	}
+	for i, w := range list {
+		d := t.doubt[ids[i]]
+		if w.Amount.Sign() == 0 || w.Asset != d.Asset || w.To != d.To || w.Amount.Cmp(d.Amount) != 0 {
+			problems["delivery "+d.Id.String()] = r.unasked(ctx, d)
+		} else {
+			delete(t.doubt, ids[i])
 		}
 	}
-	var trouble string
-	for id, t := range r.tokens {
-		here, err := r.hub.held(ctx, id, t) // newer than the BNB read, so a payout can't look like a shortfall
+	for id, row := range r.tokens {
+		here, err := r.hub.held(ctx, id, row) // newer than the BNB read, so a payout can't look like a shortfall
 		if err != nil {
 			return err
 		}
@@ -618,11 +695,11 @@ func (r *Runner) checkHealth(ctx context.Context, a *agreed) error {
 				continue
 			}
 			there = x.Amount
-			if x.Token != t.RemoteToken {
+			if x.Token != row.RemoteToken {
 				wrong++
 			}
 			minted, locked := x.Amount, here
-			if t.Info.ChainId == r.hub.RemoteChainID {
+			if row.Info.ChainId == r.hub.RemoteChainID {
 				minted, locked = here, x.Amount
 			}
 			if minted.Cmp(locked) > 0 {
@@ -630,22 +707,47 @@ func (r *Runner) checkHealth(ctx context.Context, a *agreed) error {
 			}
 		}
 		if over >= 2 {
-			trouble = fmt.Sprintf("more %s was minted than is locked: %s on SteemVM, %s on BNB", t.Info.Symbol,
-				UnitsOf(here, t.Info.Decimals), UnitsOf(there, t.Info.Decimals))
+			problems[fmt.Sprintf("supply %d", id)] = fmt.Sprintf("more %s was minted than is locked: %s on SteemVM, %s on BNB", row.Info.Symbol,
+				UnitsOf(here, row.Info.Decimals), UnitsOf(there, row.Info.Decimals))
 		}
 		if wrong >= 2 {
-			trouble = fmt.Sprintf("BNB uses another contract for %s than SteemVM's list", t.Info.Symbol)
+			problems[fmt.Sprintf("contract %d", id)] = fmt.Sprintf("BNB uses another contract for %s than SteemVM's list", row.Info.Symbol)
 		}
 	}
-	// A payout can land between the two reads, so this has to hold three times.
-	if trouble == "" {
-		r.suspect = 0
-		return nil
+	if b := a.view(); b != nil {
+		active, queued, err := strangeSet(b, r.knownSet(ctx))
+		if err != nil {
+			return err
+		}
+		if active {
+			problems["set"] = fmt.Sprintf("BNB uses the validator set %s, which SteemVM never made", b.SetHash)
+		}
+		if queued {
+			problems["next set"] = fmt.Sprintf("the validator set %s waits on BNB, which SteemVM never made", common.Hash(b.Next.Hash))
+		}
+		if strangeUnpause(r.view, b) {
+			problems["unpause"] = "BNB was unpaused, but SteemVM's validators didn't vote for that"
+		}
 	}
-	if r.suspect++; r.suspect < 3 {
-		return nil
+	if why := r.suspects.look(problems); why != "" {
+		return r.alarm(why)
 	}
-	return r.alarm(trouble)
+	for _, p := range problems {
+		r.logEvery("suspect", 30*time.Second, "bridge: something looks wrong, checking again", errors.New(p))
+	}
+	return nil
+}
+
+func (r *Runner) unasked(ctx context.Context, d Delivery) string {
+	return fmt.Sprintf("BNB delivered %s to %s as transfer %s, which SteemVM never requested", r.hub.Amount(ctx, d.Asset, d.Amount), d.To, d.Id)
+}
+
+// knownSet reports whether the hub made a validator set.
+func (r *Runner) knownSet(ctx context.Context) func(common.Hash) (bool, error) {
+	return func(h common.Hash) (bool, error) {
+		s, err := r.hub.Set(ctx, h)
+		return s.Nonce != 0, err
+	}
 }
 
 // held is what SteemVM holds of a token: what's locked, or the supply of a
@@ -662,30 +764,44 @@ func (r *Runner) alarm(why string) error {
 	return r.store.update(func(s *savedState) { s.Alarm = why })
 }
 
-// votePause joins the open pause vote, or starts one.
+// votePause joins the open pause vote, or starts one, until both sides stand
+// still.
 func (r *Runner) votePause(ctx context.Context) error {
-	if r.view.Paused || !r.view.member(r.hub.Self) {
+	if !r.view.member(r.hub.Self) {
 		return nil
 	}
-	n, zero := r.view.Actions+1, new(big.Int)
-	for _, k := range sortedKeys(r.openActions) {
-		if a := r.openActions[k]; a.Kind == KindPause && a.PassedAt == 0 {
-			n = k
+	r.relayMu.Lock()
+	b := r.relay.bnb
+	r.relayMu.Unlock()
+	strange := false
+	if b != nil {
+		var err error
+		if _, strange, err = strangeSet(b, r.knownSet(ctx)); err != nil {
+			return err
 		}
 	}
-	key := fmt.Sprintf("action %s %d", r.view.Minter, n)
-	if !r.todo(key) {
+	if !pauseWanted(r.view, b, strange, r.openActions, time.Now()) || !r.ready("pause") {
 		return nil
 	}
-	err := SignAction(ctx, r.hub, r.cfg.BridgeKey, r.view.Domain, n, KindPause, common.Address{}, zero)
+	// Signed already and still collecting: the others have to act now.
+	for n, a := range r.openActions {
+		if a.Kind == KindPause && a.PassedAt == 0 && r.done[pauseKey(r.view, n)] == r.view.ActiveHash {
+			return nil
+		}
+	}
+	n, _, err := Vote(ctx, r.hub, r.cfg.BridgeKey, r.view, KindPause, common.Address{}, new(big.Int))
 	if err != nil && !isRevert(err, "AlreadyDone") {
-		r.fail(key, 3*time.Second) // somebody may have taken the number: look again
+		r.retry["pause"] = backoff{until: time.Now().Add(3 * time.Second)}
 		return err
 	}
-	r.mark(key)
-	r.log.Info("bridge: voted to pause", "action", n)
+	r.mark(pauseKey(r.view, n))
+	if err == nil {
+		r.log.Info("bridge: voted to pause", "action", n)
+	}
 	return nil
 }
+
+func pauseKey(v *View, n uint64) string { return fmt.Sprintf("action %s %d", v.Minter, n) }
 
 func (r *Runner) confirmSet(ctx context.Context) error {
 	t := r.trackFor(r.view.Minter)
@@ -701,7 +817,7 @@ func (r *Runner) confirmSet(ctx context.Context) error {
 		return nil
 	}
 	err := r.hub.Send(ctx, &hubABI, r.hub.Addr, "confirmSetUpdate", [32]byte(s.SetHash), s.SetCarrier)
-	if isRevert(err, "Unknown") { // the others completed it a moment ago
+	if isRevert(err, "Unknown") { // the others completed it a moment ago, or it's an alarm
 		return nil
 	}
 	return r.report(key, err,
@@ -713,27 +829,29 @@ func (r *Runner) confirmReturns(ctx context.Context) error {
 	for _, t := range r.tracks {
 		var facts []ReturnFact
 		var keys []string
+		var ns []uint64
 		for _, n := range sortedKeys(t.returns) {
-			x := t.returns[n]
-			key := fmt.Sprintf("return %s %d", t.minter, n)
-			if _, ok := r.tokens[x.Asset]; !ok { // BNB listed it a moment ago; SteemVM follows once that's confirmed
+			if _, ok := r.tokens[t.returns[n].Asset]; !ok { // BNB listed it a moment ago; SteemVM follows once that's confirmed
 				continue
 			}
-			if !r.todo(key) {
-				continue
+			if r.todo(returnKey(t, n)) && len(ns) < manyOpen {
+				ns = append(ns, n)
 			}
-			st, err := r.hub.ReturnState(ctx, t.minter, n)
-			if err != nil {
-				return err
-			}
+		}
+		list, err := r.hub.ReturnStates(ctx, t.minter, ns)
+		if err != nil {
+			return err
+		}
+		for i, st := range list {
+			n, key := ns[i], returnKey(t, ns[i])
 			if st.FinalizedAt != 0 {
 				r.mark(key)
 				continue
 			}
-			facts = append(facts, ReturnFact{t.minter, bigU(n), x.Asset, x.Sender, x.To, x.Amount})
-			keys = append(keys, key)
-			if len(facts) == batchSize {
-				break
+			if len(facts) < batchSize {
+				x := t.returns[n]
+				facts = append(facts, ReturnFact{t.minter, bigU(n), x.Asset, x.Sender, x.To, x.Amount})
+				keys = append(keys, key)
 			}
 		}
 		errs = append(errs, confirmBatch(ctx, r, 250_000, "confirmReturns", "bridge: confirmed returns from BNB", facts, keys))
@@ -741,38 +859,44 @@ func (r *Runner) confirmReturns(ctx context.Context) error {
 	return errors.Join(errs...)
 }
 
+func returnKey(t *track, n uint64) string { return fmt.Sprintf("return %s %d", t.minter, n) }
+
 func (r *Runner) confirmDeliveries(ctx context.Context) error {
 	var errs []error
 	for _, t := range r.tracks {
 		var facts []CarriedFact
 		var keys []string
-		for _, i := range sortedKeys(t.deliver) {
-			d := t.deliver[i]
-			id := d.Id.Uint64()
-			w, err := r.hub.Withdrawal(ctx, id)
-			if err != nil {
-				return err
-			}
+		at := firstN(sortedKeys(t.deliver), manyOpen)
+		ids := make([]uint64, len(at))
+		for i, k := range at {
+			ids[i] = t.deliver[k].Id.Uint64()
+		}
+		list, err := r.hub.Withdrawals(ctx, ids)
+		if err != nil {
+			return err
+		}
+		for i, w := range list {
+			d := t.deliver[at[i]]
 			if w.Delivered {
-				delete(t.deliver, i)
+				delete(t.deliver, at[i])
 				continue
 			}
 			if w.Asset != d.Asset || w.To != d.To || w.Amount.Cmp(d.Amount) != 0 {
-				return r.alarm(fmt.Sprintf("the delivery of transfer %d on BNB differs from the request", id))
+				r.logEvery("differs", time.Minute, "bridge: not confirming a delivery", errors.New(r.unasked(ctx, d))) // checkHealth raises the alarm
+				continue
 			}
-			key := fmt.Sprintf("delivery %d", id)
-			if !r.todo(key) {
+			key := fmt.Sprintf("delivery %d", ids[i])
+			if len(facts) == batchSize || !r.todo(key) {
 				continue
 			}
 			facts, keys = append(facts, CarriedFact{d.Id, d.Relayer}), append(keys, key)
-			if len(facts) == batchSize {
-				break
-			}
 		}
 		errs = append(errs, confirmBatch(ctx, r, 250_000, "confirmDeliveries", "bridge: confirmed deliveries on BNB", facts, keys))
 	}
 	return errors.Join(errs...)
 }
+
+func firstN(list []uint64, n int) []uint64 { return list[:min(n, len(list))] }
 
 func (r *Runner) confirmActions(ctx context.Context) error {
 	spare := uint64(250_000)
@@ -783,11 +907,12 @@ func (r *Runner) confirmActions(ctx context.Context) error {
 			continue
 		}
 		for _, x := range t.last.Actions {
-			a, ok := r.openActions[x.Nonce]
-			if !ok || a.Carried || x.Hash != HashAction(bigU(x.Nonce), a.Kind, a.Target, a.Value) {
+			n := numberOf(x.Nonce)
+			a, ok := r.openActions[n]
+			if !ok || a.Carried || a.nonce(n) != x.Nonce || x.Hash != a.hash(n) {
 				continue
 			}
-			if a.Kind == KindMigrate { // counts only once the tokens have moved
+			if a.Kind == KindMigrate && a.Target != t.minter { // counts only once the tokens have moved
 				if t.last.States[0].MigratedTo != a.Target || t.last.States[1].MigratedTo != a.Target {
 					continue
 				}
@@ -799,9 +924,9 @@ func (r *Runner) confirmActions(ctx context.Context) error {
 				}
 				spare += listingGas
 			}
-			key := fmt.Sprintf("carried %d", x.Nonce)
+			key := fmt.Sprintf("carried %d", n)
 			if r.todo(key) {
-				facts, keys = append(facts, CarriedFact{bigU(x.Nonce), x.Relayer}), append(keys, key)
+				facts, keys = append(facts, CarriedFact{bigU(n), x.Relayer}), append(keys, key)
 			}
 		}
 	}
@@ -862,34 +987,50 @@ func (r *Runner) payReturns(ctx context.Context) error {
 	}
 	var errs []error
 	for _, t := range r.tracks {
-		for _, n := range sortedKeys(t.returns) {
-			st, err := r.hub.ReturnState(ctx, t.minter, n)
-			if err != nil {
-				return err
-			}
+		ns := firstN(sortedKeys(t.returns), manyOpen)
+		list, err := r.hub.ReturnStates(ctx, t.minter, ns)
+		if err != nil {
+			return err
+		}
+		sent := 0
+		for i, st := range list {
+			n := ns[i]
+			key := fmt.Sprintf("pay %s %d", t.minter, n)
 			if st.Paid {
 				delete(t.returns, n)
+				delete(r.lost, key)
 				continue
 			}
-			if st.FinalizedAt == 0 {
+			if st.FinalizedAt == 0 || sent == batchSize {
 				continue
 			}
-			key := fmt.Sprintf("pay %s %d", t.minter, n)
 			order := rankFirst(r.view.Active.Signers, key, st.FinalizedBy)
 			if !r.ready(key) || time.Since(unix(st.FinalizedAt)) < r.cfg.Turn*time.Duration(indexOf(order, r.hub.Self)) {
 				continue
 			}
-			err = r.hub.Send(ctx, &hubABI, r.hub.Addr, "payOut", t.minter, bigU(n))
+			err := r.hub.PayOut(ctx, t.minter, n)
+			var onChain *OnChainError
 			switch {
 			case err == nil:
+				sent++
 				r.log.Info("bridge: paid a return", "number", n, "to", st.To, "amount", r.hub.Amount(ctx, st.Asset, st.Amount))
 				delete(t.returns, n)
 			case isRevert(err, "AlreadyDone"):
 				delete(t.returns, n)
+			case errors.Is(err, errReserve):
+				r.logEvery("reserve", 10*time.Minute, "bridge: no payouts from this validator", err)
+				return errors.Join(errs...)
 			case isRevert(err, "DailyLimitExceeded"):
 				r.fail(key, time.Minute)
 				r.logEvery(key, time.Hour, "bridge: a payout waits for the daily limit", err)
-			default: // e.g. a recipient that refuses STEEM: keep trying, ever more rarely
+			case errors.As(err, &onChain): // it cost gas, so a recipient must not be able to repeat that
+				if r.lost[key]++; r.lost[key] < maxLost {
+					r.fail(key, 5*time.Minute)
+				} else {
+					r.retry[key] = backoff{until: time.Now().Add(24 * time.Hour)}
+				}
+				errs = append(errs, fmt.Errorf("return %d to %s: %w", n, st.To, err))
+			default: // e.g. a token that refuses the recipient: keep trying, ever more rarely
 				r.fail(key, 30*time.Second)
 				errs = append(errs, fmt.Errorf("return %d to %s: %w", n, st.To, err))
 			}
@@ -897,6 +1038,10 @@ func (r *Runner) payReturns(ctx context.Context) error {
 	}
 	return errors.Join(errs...)
 }
+
+// maxLost is how many failed payouts of one return this validator pays for before
+// it tries only once a day.
+const maxLost = 3
 
 // save remembers where to resume: before the oldest thing still open.
 func (r *Runner) save(context.Context) error {

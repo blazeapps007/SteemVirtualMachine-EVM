@@ -7,6 +7,8 @@ import _ "embed"
 var (
 	//go:embed abi/Hub.json
 	HubABI []byte
+	//go:embed abi/Votes.json
+	VotesABI []byte
 	//go:embed abi/Sets.json
 	SetsABI []byte
 	//go:embed abi/Rpcs.json

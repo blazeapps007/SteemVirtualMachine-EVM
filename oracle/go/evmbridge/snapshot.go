@@ -29,13 +29,23 @@ type remoteState struct {
 	SetBlock   uint64
 	SetHash    common.Hash
 	SetCarrier common.Address
+	Next       nextSet
 	Paused     bool
+	LastPause  uint64
 	MigratedTo common.Address
 	Previous   common.Address
 	Assets     []assetState
 	Returns    []Return
 	Deliveries []Delivery
 	Actions    []carriedAction
+}
+
+// nextSet is a validator set BNB accepted that waits to take effect.
+type nextSet struct {
+	Hash    [32]byte
+	Nonce   uint64
+	ReadyAt uint64 // 0 = nothing waits
+	Carrier common.Address
 }
 
 // asset is what BNB reported about one token; nil if it doesn't list it.
@@ -59,7 +69,10 @@ type minterSnapshot struct {
 	SetBlock   uint64
 	SetCarrier common.Address
 	SetHash    [32]byte
+	NextSet    nextSet
 	Paused     bool
+	PausedAt   uint64
+	LastPause  *big.Int
 	MigratedTo common.Address
 	Previous   common.Address
 	Assets     []assetState
@@ -92,7 +105,8 @@ func readRemote(ctx context.Context, c *ethclient.Client, minter common.Address,
 		return nil, err
 	}
 	s.SetNonce, s.SetBlock, s.SetHash, s.SetCarrier = v.SetNonce, v.SetBlock, v.SetHash, v.SetCarrier
-	s.Paused, s.MigratedTo, s.Previous = v.Paused, v.MigratedTo, v.Previous
+	s.Next, s.Paused, s.LastPause = v.NextSet, v.Paused, v.LastPause.Uint64()
+	s.MigratedTo, s.Previous = v.MigratedTo, v.Previous
 	s.Assets = v.Assets
 	s.Returns, s.Deliveries = v.Returned, v.Deliveries
 	for _, x := range v.Actions {

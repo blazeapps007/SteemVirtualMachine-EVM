@@ -170,6 +170,16 @@ func onTwo[T any](ctx context.Context, r *Remote, f func(context.Context, *ethcl
 	return onN(ctx, r, 2, f)
 }
 
+// onTwoOrOne is onTwo, except that for something urgent one answer will do if no
+// second provider can be reached.
+func onTwoOrOne[T any](ctx context.Context, r *Remote, urgent bool, f func(context.Context, *ethclient.Client) (T, error)) ([]T, error) {
+	got, _, err := onTwo(ctx, r, f)
+	if err != nil && urgent {
+		got, _, err = onN(ctx, r, 1, f)
+	}
+	return got, err
+}
+
 func onN[T any](ctx context.Context, r *Remote, n int, f func(context.Context, *ethclient.Client) (T, error)) ([]T, []string, error) {
 	providers, pool := r.order()
 	if len(providers) < n {
