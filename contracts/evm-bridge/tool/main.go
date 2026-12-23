@@ -121,7 +121,7 @@ func main() {
 
 func run(args []string) error {
 	if len(args) < 2 {
-		return errors.New("usage: bridgetool <keys|deploy|minter|out|back|mock|replace|gas|stake|again|attack|drill|show> <dir> …")
+		return errors.New("usage: bridgetool <keys|deploy|minter|out|back|mock|replace|gas|stake|again|race|attack|drill|show> <dir> …")
 	}
 	sdk.GetConfig().SetBech32PrefixForAccount("steem", "steempub")
 	cmd, dir, args := args[0], args[1], args[2:]
@@ -130,7 +130,7 @@ func run(args []string) error {
 		return err
 	}
 	t := &tool{dir: dir, cfg: c}
-	need := map[string]int{"out": 3, "back": 2, "mock": 4, "gas": 2, "stake": 2, "again": 1}[cmd]
+	need := map[string]int{"out": 3, "back": 2, "mock": 4, "gas": 2, "stake": 2, "again": 1, "race": 2}[cmd]
 	if len(args) < need {
 		return fmt.Errorf("%s needs %d more argument(s)", cmd, need)
 	}
@@ -164,6 +164,8 @@ func run(args []string) error {
 		return t.stake(args[0], args[1])
 	case "again":
 		return t.again(args[0])
+	case "race":
+		return t.race(args[0], args[1] == "together")
 	case "attack":
 		return t.attack()
 	case "drill":
@@ -949,26 +951,7 @@ func (t *tool) again(arg string) error {
 	if err != nil {
 		return err
 	}
-	w, err := h.Withdrawal(ctx, id)
-	if err != nil {
-		return err
-	}
-	n := new(big.Int).SetUint64(id)
-	who, all, _, err := h.Signatures(ctx, evmbridge.Digest(v.Domain, evmbridge.HashDeliver(n, w.Asset, w.To, w.Amount)))
-	if err != nil {
-		return err
-	}
-	var sigs []evmbridge.Sig
-	for i, signer := range v.Active.Signers {
-		for j := range who {
-			if who[j] == signer {
-				all[j].Index = uint16(i) //nolint:gosec // small
-				sigs = append(sigs, all[j])
-			}
-		}
-	}
-	data, err := evmbridge.MinterABI().Pack("deliver", n, w.Asset, w.To, w.Amount,
-		evmbridge.ValidatorSet{Nonce: v.Active.Nonce, Signers: v.Active.Signers, Weights: v.Active.Weights}, sigs)
+	data, weight, err := delivery(h, v, id)
 	if err != nil {
 		return err
 	}
@@ -978,7 +961,7 @@ func (t *tool) again(arg string) error {
 	if err == nil {
 		return fmt.Errorf("transfer %d would be ACCEPTED again", id)
 	}
-	fmt.Printf("%d signatures, answer: %s\n", len(sigs), evmbridge.ErrorName(err))
+	fmt.Printf("%d weight of signatures, answer: %s\n", weight, evmbridge.ErrorName(err))
 	price, err := t.remote.c.SuggestGasPrice(ctx)
 	if err != nil {
 		return err
@@ -1007,6 +990,117 @@ func (t *tool) again(arg string) error {
 		time.Sleep(time.Second)
 	}
 	return fmt.Errorf("transaction %s not mined", tx.Hash())
+}
+
+// delivery packs the call that delivers a transfer, with the signatures stored
+// for it and their weight.
+func delivery(h *evmbridge.Hub, v *evmbridge.View, id uint64) ([]byte, int, error) {
+	w, err := h.Withdrawal(ctx, id)
+	if err != nil {
+		return nil, 0, err
+	}
+	n := new(big.Int).SetUint64(id)
+	who, all, _, err := h.Signatures(ctx, evmbridge.Digest(v.Domain, evmbridge.HashDeliver(n, w.Asset, w.To, w.Amount)))
+	if err != nil {
+		return nil, 0, err
+	}
+	var sigs []evmbridge.Sig
+	weight := 0
+	for i, signer := range v.Active.Signers {
+		for j := range who {
+			if who[j] == signer {
+				all[j].Index = uint16(i) //nolint:gosec // small
+				sigs = append(sigs, all[j])
+				weight += int(v.Active.Weights[i])
+			}
+		}
+	}
+	data, err := evmbridge.MinterABI().Pack("deliver", n, w.Asset, w.To, w.Amount,
+		evmbridge.ValidatorSet{Nonce: v.Active.Nonce, Signers: v.Active.Signers, Weights: v.Active.Weights}, sigs)
+	return data, weight, err
+}
+
+// race makes two listed relayers deliver the same new transfer: together, or the
+// second as soon as the first is in a block. Exactly one may succeed. The transfer
+// pays no fee, so the relayers of the running oracles leave it alone.
+func (t *tool) race(amount string, together bool) error {
+	if err := t.out("steem", amount, "0"); err != nil {
+		return err
+	}
+	h, err := t.hub(key(t.keys.Validators[0].Bridge))
+	if err != nil {
+		return err
+	}
+	v, err := h.View(ctx)
+	if err != nil {
+		return err
+	}
+	id := v.LastID
+	var data []byte
+	for i, weight := 0, 0; weight < 7500; i++ {
+		if i == 60 {
+			return fmt.Errorf("transfer %d has only %d weight of signatures", id, weight)
+		}
+		time.Sleep(2 * time.Second)
+		if data, weight, err = delivery(h, v, id); err != nil {
+			return err
+		}
+	}
+	price, err := t.remote.c.SuggestGasPrice(ctx)
+	if err != nil {
+		return err
+	}
+	price.Mul(price, big.NewInt(2))
+	var txs [2]*types.Transaction
+	for i := range txs {
+		k := key(t.keys.Validators[i].Operator)
+		nonce, err := t.remote.c.PendingNonceAt(ctx, crypto.PubkeyToAddress(k.PublicKey))
+		if err != nil {
+			return err
+		}
+		if txs[i], err = types.SignNewTx(k, types.LatestSignerForChainID(t.remote.id), &types.LegacyTx{
+			Nonce: nonce, GasPrice: price, Gas: 2_000_000, To: &t.dep.Minter, Data: data,
+		}); err != nil {
+			return err
+		}
+	}
+	mined := func(tx *types.Transaction) (*types.Receipt, error) {
+		for i := 0; i < 180; i++ {
+			if r, err := t.remote.c.TransactionReceipt(ctx, tx.Hash()); err == nil {
+				return r, nil
+			}
+			time.Sleep(500 * time.Millisecond)
+		}
+		return nil, fmt.Errorf("transaction %s not mined", tx.Hash())
+	}
+	ok := 0
+	for i, tx := range txs {
+		if err := t.remote.c.SendTransaction(ctx, tx); err != nil {
+			return err
+		}
+		if i == 0 && !together {
+			if _, err := mined(tx); err != nil {
+				return err
+			}
+		}
+	}
+	for i, tx := range txs {
+		r, err := mined(tx)
+		if err != nil {
+			return err
+		}
+		ok += int(r.Status) //nolint:gosec // 0 or 1
+		fmt.Printf("transfer %d, %s: %s, block %s, position %d, status %d, gas %d\n",
+			id, t.keys.Validators[i].Name, tx.Hash(), r.BlockNumber, r.TransactionIndex, r.Status, r.GasUsed)
+	}
+	if final, err := t.remote.c.HeaderByNumber(ctx, big.NewInt(-3)); err == nil {
+		fmt.Printf("newest final block: %s\n", final.Number)
+	}
+	if ok != 1 {
+		return fmt.Errorf("%d of 2 deliveries succeeded, expected exactly 1", ok)
+	}
+	fmt.Println("exactly one delivery succeeded")
+	return nil
 }
 
 // drill plays a thief who has the bridge keys of four validators (over 7500
