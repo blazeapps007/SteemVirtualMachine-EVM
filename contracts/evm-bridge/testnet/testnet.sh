@@ -5,7 +5,7 @@
 #   ./testnet.sh build            compile the testnet node, the oracle and the tool
 #   ./testnet.sh create           keys, then the chain from the snapshot volume (snapshot.sh makes that)
 #   ./testnet.sh up | down        start or stop the five nodes
-#   ./testnet.sh deploy <run>     deploy the bridge, start the oracles ("local" or "sepolia")
+#   ./testnet.sh deploy <run>     deploy the bridge, start the oracles ("local", "sepolia" or "bsctest")
 #   ./testnet.sh tool <run> ...   run bridgetool (out, back, gas, stake, attack, show)
 #   ./testnet.sh cli <run> <n> …  run an operator command as validator n
 #   ./testnet.sh oracles <run>    (re)start the oracles; ./testnet.sh logs <n> [lines]
