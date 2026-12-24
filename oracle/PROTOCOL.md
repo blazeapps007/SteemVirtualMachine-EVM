@@ -607,7 +607,11 @@ language must do exactly the same way:
 
 - **Messenger fee:** every member of the active set calls `SvmBridgeFees.reportFee` when its own report is over 12 hours old or more than 10% off,
   at most every 10 minutes: `gas × gasPrice × 1.15 × 1.10 × (STEEM per BNB)`, rounded up to 0.001 STEEM. `gas` is 265,000 + 1,000 per validator in the set
-  + 6,200 per signature needed to reach 7500, heaviest first. `gasPrice` is the lower answer of two providers. Without a BNB or STEEM price, report nothing.
+  + 6,200 per signature needed to reach 7500, heaviest first. `gasPrice` is the middle answer of all providers (the higher
+  of two), and the messenger pays that price × 1.15, so the fee covers it.
+  STEEM per BNB is Chainlink's BNB/USD on BNB Chain (`0x0567F2323251f0Aab15c8dFb1967E4e8A7D42aeE`; testnet `0x2514895c72f50D8bd4B4F9b1110F0D6bD2c97526`;
+  the lower answer of two providers, at most 3 hours old) over `STEEM/USD_External` from the price precompile `0x…0902` (at most 24 hours old). If either is missing,
+  take both prices from `ORACLE_PRICE_SOURCE`. Without a price, report nothing.
 - **Alarm:** stop signing at once, remember it across restarts, and vote to pause (SPEC §9).
 - **After a set change** repeat every report that isn't final yet: the hub then recounts it against the new set.
 - State is in `evm_bridge_state.json` and the generated key in `evm_bridge_key` (both in `ORACLE_STATE_DIR`).

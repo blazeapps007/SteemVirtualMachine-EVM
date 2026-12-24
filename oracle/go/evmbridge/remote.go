@@ -7,6 +7,7 @@ import (
 	"math/big"
 	"net/http"
 	"net/url"
+	"slices"
 	"sort"
 	"strings"
 	"sync"
@@ -161,6 +162,36 @@ func (r *Remote) failed(p *provider, pool *nodepool.Pool) {
 	p.next++ // the provider's other address next time
 	r.mu.Unlock()
 	pool.Fail(p.name)
+}
+
+// gasPriceTimeout is short: a slow provider's opinion isn't worth part of a turn.
+const gasPriceTimeout = 4 * time.Second
+
+// GasPrice asks every provider at once and takes the middle answer (the higher of
+// two). They often disagree by half, so validators that each trusted their own pair
+// would report one price and pay another.
+func (r *Remote) GasPrice(ctx context.Context) (*big.Int, error) {
+	providers, _ := r.order()
+	ctx, cancel := context.WithTimeout(ctx, gasPriceTimeout)
+	defer cancel()
+	answers := make([]*big.Int, len(providers))
+	var wg sync.WaitGroup
+	for i, p := range providers {
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			if v, err := r.client(p).SuggestGasPrice(ctx); err == nil && v.Sign() > 0 {
+				answers[i] = v
+			}
+		}()
+	}
+	wg.Wait()
+	answers = slices.DeleteFunc(answers, func(v *big.Int) bool { return v == nil })
+	if len(answers) < 2 {
+		return nil, fmt.Errorf("%d of %d RPC providers told their gas price, 2 are needed", len(answers), len(providers))
+	}
+	slices.SortFunc(answers, (*big.Int).Cmp)
+	return answers[len(answers)/2], nil
 }
 
 // onTwo runs f on providers until two of them have answered, asking the first

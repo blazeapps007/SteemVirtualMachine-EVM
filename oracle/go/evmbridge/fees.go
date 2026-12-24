@@ -10,7 +10,6 @@ import (
 	"time"
 
 	"github.com/ethereum/go-ethereum/common"
-	"github.com/ethereum/go-ethereum/ethclient"
 )
 
 const (
@@ -32,8 +31,8 @@ const (
 	deliverGas       = 265_000
 	deliverGasPerKey = 1_000 // validators in the set
 	deliverGasPerSig = 6_200 // signatures it takes to reach 7500
-	// sendPrice is what a messenger pays, in percent of the gas price providers
-	// suggest, and messengerMargin is what it earns on top of that.
+	// sendPrice is what a messenger pays, in percent of Remote.GasPrice, and
+	// messengerMargin is what it earns on top of that.
 	sendPrice       = 115
 	messengerMargin = 110
 )
@@ -75,6 +74,7 @@ type feeLoop struct {
 	ctx context.Context
 
 	coin       float64 // STEEM per gas coin of the other chain
+	coinFrom   string
 	coinAt     time.Time
 	reportedAt time.Time
 	claimed    map[string]time.Time
@@ -134,7 +134,7 @@ func (l *feeLoop) report(v *View) error {
 		return err
 	}
 	l.reportedAt = time.Now()
-	l.log.Info("bridge: reported what a delivery costs", "steem", Units(fee))
+	l.log.Info("bridge: reported what a delivery costs", "steem", Units(fee), "steem_per_coin", fmt.Sprintf("%.0f", l.coin), "price_from", l.coinFrom)
 	return nil
 }
 
@@ -149,25 +149,15 @@ func reportWanted(last feeReport, fee *big.Int, now time.Time) bool {
 // estimate is a delivery's gas on the other chain in STEEM, plus 10%.
 func (l *feeLoop) estimate(weights []uint16) (*big.Int, error) {
 	if l.coin == 0 || time.Since(l.coinAt) > priceLife {
-		if l.cfg.CoinPrice == nil {
-			return nil, errors.New("no price source is set (ORACLE_PRICE_SOURCE)")
-		}
-		p, err := l.cfg.CoinPrice()
+		p, from, err := l.coinPrice()
 		if err != nil {
 			return nil, err
 		}
-		l.coin, l.coinAt = p, time.Now()
+		l.coin, l.coinFrom, l.coinAt = p, from, time.Now()
 	}
-	got, _, err := onTwo(l.ctx, l.remote, func(ctx context.Context, c *ethclient.Client) (*big.Int, error) {
-		return c.SuggestGasPrice(ctx)
-	})
+	price, err := l.remote.GasPrice(l.ctx)
 	if err != nil {
 		return nil, err
-	}
-	// The lower answer: a provider that asks for too much must not make users pay it.
-	price := got[0]
-	if got[1].Cmp(price) < 0 {
-		price = got[1]
 	}
 	return deliveryFee(price, l.coin, weights)
 }

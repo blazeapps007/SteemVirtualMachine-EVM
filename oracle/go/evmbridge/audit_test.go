@@ -1,6 +1,7 @@
 package evmbridge
 
 import (
+	"cmp"
 	"context"
 	"encoding/json"
 	"errors"
@@ -40,6 +41,7 @@ type fakeNode struct {
 	sent     []*types.Transaction
 	failTx   bool
 	code     bool                      // every address has code
+	gasPrice int64                     // 0 = 1 gwei
 	refuse   map[common.Address]string // simulations from this sender revert with that error
 }
 
@@ -122,7 +124,7 @@ func (f *fakeNode) handle(q rpcRequest) (any, string) {
 		h := &types.Header{Number: big.NewInt(100), Difficulty: new(big.Int), Time: uint64(time.Now().Add(-f.age).Unix())} //nolint:gosec // test
 		return h, ""
 	case "eth_gasPrice":
-		return "0x3b9aca00", ""
+		return (*hexutil.Big)(big.NewInt(cmp.Or(f.gasPrice, 1e9))), ""
 	case "eth_getCode":
 		if f.code {
 			return "0x00", ""

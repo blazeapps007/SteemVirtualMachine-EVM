@@ -31,9 +31,12 @@ type Config struct {
 	RPCs        []RPC  // the operator's own BNB RPCs; empty = the shared list on the hub
 	RPCChainID  uint64 // the chain those RPCs are for
 
-	// CoinPrice tells how much STEEM one gas coin of the other chain is worth.
-	CoinPrice func() (float64, error)
-	Payee     common.Address // who gets this validator's fees; zero = the operator address
+	// How much STEEM one gas coin of the other chain is worth: a fixed number for
+	// test chains, and a website to ask when the prices on chain can't be read.
+	FixedCoinPrice float64
+	CoinPrice      func() (float64, error)
+
+	Payee common.Address // who gets this validator's fees; zero = the operator address
 
 	Messenger        bool
 	MessengerMaxCost *big.Int // most BNB to spend per day, in wei

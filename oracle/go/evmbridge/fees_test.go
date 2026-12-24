@@ -67,7 +67,7 @@ func testFees(t *testing.T) (*fakeNode, *feeLoop) {
 	f.constant(feesABI, "treasury", addr(6))
 	f.constant(feesABI, "claimable", []*big.Int{new(big.Int), new(big.Int)})
 	f.constant(feesABI, "reports", new(big.Int), uint64(0))
-	r.cfg.CoinPrice = func() (float64, error) { return 1000, nil }
+	r.cfg.FixedCoinPrice = 1000
 	return f, &feeLoop{Runner: r, ctx: context.Background(), claimed: map[string]time.Time{}}
 }
 
@@ -95,7 +95,7 @@ func TestFeeReport(t *testing.T) {
 
 	// Without a price nothing is reported, and the old fee stays.
 	f.constant(feesABI, "reports", new(big.Int), uint64(0))
-	l.coin = 0
+	l.coin, l.cfg.FixedCoinPrice = 0, 0
 	l.cfg.CoinPrice = func() (float64, error) { return 0, errors.New("site is down") }
 	require.ErrorContains(t, l.pass(), "site is down")
 	l.cfg.CoinPrice = nil

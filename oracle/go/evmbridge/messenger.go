@@ -1089,6 +1089,17 @@ func (l *messengerLoop) sendRemote(x remoteTx, wait time.Duration) (bool, error)
 		nonce, gas uint64
 		price      *big.Int
 	}
+	// The price the messenger fee is worked out from, so that the fee covers it. A
+	// pause doesn't wait for it, and pays the higher price of the two providers.
+	usual := make(chan *big.Int, 1)
+	if x.free {
+		usual <- nil
+	} else {
+		go func() {
+			p, _ := l.remote.GasPrice(l.ctx)
+			usual <- p
+		}()
+	}
 	got, err := onTwoOrOne(l.ctx, l.remote, x.free, func(ctx context.Context, c *ethclient.Client) (info, error) {
 		var i info
 		var err error
@@ -1111,6 +1122,9 @@ func (l *messengerLoop) sendRemote(x remoteTx, wait time.Duration) (bool, error)
 	nonce, gas, price := max(a.nonce, b.nonce), max(a.gas, b.gas), a.price
 	if b.price.Cmp(price) > 0 {
 		price = b.price
+	}
+	if p := <-usual; p != nil {
+		price = p
 	}
 	gas += gas / 4
 	price = percent(price, sendPrice)

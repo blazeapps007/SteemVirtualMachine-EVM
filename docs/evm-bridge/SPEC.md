@@ -184,7 +184,8 @@ counts such transfers and warns first.
 Example for 1,000 STEEM: 999 wSTEEM arrive. Of the 1 STEEM fee, the treasury gets 0.25, the validators share 0.25 and the messenger gets 0.5, plus the messenger fee.
 
 - **Coming from BNB is free.** The user pays only BNB's own gas.
-- **The messenger fee follows the gas price.** Every oracle works out what a delivery costs: gas × BNB's gas price × STEEM per BNB, plus 10%. It reports that
+- **The messenger fee follows the gas price.** Every oracle works out what a delivery costs: gas × BNB's gas price × STEEM per BNB, plus 10%. The gas price is the
+  middle answer of all RPC providers, and messengers pay that same price, so the fee covers the gas. The oracle reports it
   on SteemVM when it has moved by more than 10%, or after 12 hours. The fee is the **middle report by weight**, so nobody with less than half the reporting weight can move it far.
   Reports count for one day, and the fee changes only while validators with 6700 weight have reported; otherwise the last one stays.
 - **A transfer that pays less is refused** (`FeeTooLow`). An app should read `quote(amount)` and add a little, in case the fee rises before the transaction lands.
@@ -320,7 +321,8 @@ uint256 cap, uint256 dailyLimit, uint256 minAmount`; its action's `target` is th
 
 Settings are in `oracle/.env.example`. The oracle needs its own node's **EVM JSON-RPC** (`[json-rpc] enable = true` in `app.toml`;
 it's off in the template). Its bridge key needs about 1 STEEM for gas: a report costs well under 0.001 STEEM. For the messenger
-fee it asks the oracle's price source (`ORACLE_PRICE_SOURCE`) for BNB. Without one, the validator doesn't report that fee; everything else works.
+fee it reads two prices that are already on chain, free and without a key: BNB/USD from Chainlink on BNB Chain and STEEM/USD from SteemVM's price feed. If one is missing
+or old, it asks the oracle's price source (`ORACLE_PRICE_SOURCE`). Without any price, the validator doesn't report that fee; everything else works.
 
 `steem-oracle-go bridge <command>`: `status`, `address`, `start`, `actions`, `approve`, `pause`, `unpause`, `tokens`,
 `add-token`, `close-token`, `open-token`, `set-cap`, `set-daily-limit`, `set-min`, `set-messenger-balance`, `set-messenger-reward`, `set-bridge-fee`, `add-rpc`, `remove-rpc`, `migrate`, `clear-alarm`. `run` starts the

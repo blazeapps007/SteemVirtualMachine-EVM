@@ -99,22 +99,21 @@ func bridgeConfig(stateDir string, prices relayer.ExternalPriceClient) (evmbridg
 		}
 		cfg.Payee = common.HexToAddress(p)
 	}
-	cfg.CoinPrice, err = coinPrice(prices)
-	return cfg, err
+	// Test chains whose gas coin has no market get a fixed price.
+	if s := strings.TrimSpace(os.Getenv("ORACLE_BRIDGE_COIN_PRICE")); s != "" {
+		if cfg.FixedCoinPrice, err = strconv.ParseFloat(s, 64); err != nil || !(cfg.FixedCoinPrice > 0) || math.IsInf(cfg.FixedCoinPrice, 0) {
+			return cfg, fmt.Errorf("ORACLE_BRIDGE_COIN_PRICE: %q is not a price", s)
+		}
+	}
+	cfg.CoinPrice = coinPrice(prices)
+	return cfg, nil
 }
 
-// coinPrice tells how much STEEM one BNB is worth: a fixed number on test networks,
-// otherwise from the price source this oracle already uses. Nil if there is none.
-func coinPrice(prices relayer.ExternalPriceClient) (func() (float64, error), error) {
-	if s := strings.TrimSpace(os.Getenv("ORACLE_BRIDGE_COIN_PRICE")); s != "" {
-		p, err := strconv.ParseFloat(s, 64)
-		if err != nil || !(p > 0) || math.IsInf(p, 0) {
-			return nil, fmt.Errorf("ORACLE_BRIDGE_COIN_PRICE: %q is not a price", s)
-		}
-		return func() (float64, error) { return p, nil }, nil
-	}
+// coinPrice asks the price source this oracle already uses how much STEEM one BNB is
+// worth. It's the backup for the prices on chain. Nil if there is no source.
+func coinPrice(prices relayer.ExternalPriceClient) func() (float64, error) {
 	if prices == nil {
-		return nil, nil
+		return nil
 	}
 	return func() (float64, error) {
 		usd, err := prices.FetchUSDPrices([]string{"BNB", "STEEM"})
@@ -126,7 +125,7 @@ func coinPrice(prices relayer.ExternalPriceClient) (func() (float64, error), err
 			return 0, errors.New("the price source has no price for BNB or STEEM")
 		}
 		return bnb.Quo(steem).Float64()
-	}, nil
+	}
 }
 
 // startBridge runs the bridge beside the Steem relayer when ORACLE_BRIDGE_ENABLED is
