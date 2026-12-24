@@ -590,7 +590,7 @@ func feeStatus(ctx context.Context, cfg Config, h *Hub, tokens map[uint32]TokenR
 	}
 	fmt.Fprintf(out, "  a transfer must be worth $%s: at least %s\n", Units(usd), strings.Join(least, ", "))
 	if len(unpriced) > 0 && usd.Sign() > 0 {
-		fmt.Fprintf(out, "  no price less than a day old, so only the fixed minimum counts: %s\n", strings.Join(unpriced, ", "))
+		fmt.Fprintf(out, "  no recent price or none set, so only the fixed minimum counts: %s\n", strings.Join(unpriced, ", "))
 	}
 	treasury, err := feesRead[common.Address](ctx, h, "treasury")
 	if err != nil {
