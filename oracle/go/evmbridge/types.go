@@ -122,6 +122,16 @@ func (s SetData) weightOf(signer common.Address) uint16 {
 	return 0
 }
 
+// signerOf is the key a validator is listed under, zero if it isn't in the set.
+func (s SetData) signerOf(operator common.Address) common.Address {
+	for i, op := range s.Operators {
+		if op == operator && i < len(s.Signers) {
+			return s.Signers[i]
+		}
+	}
+	return common.Address{}
+}
+
 type Withdrawal struct {
 	Asset     uint32
 	Sender    common.Address
@@ -350,7 +360,7 @@ func revertName(err error) (string, []byte) {
 		}
 	}
 	if msg, err := abi.UnpackRevert(data); err == nil {
-		return msg, data
+		return plain(msg[:min(len(msg), 200)]), data
 	}
 	return "", nil
 }

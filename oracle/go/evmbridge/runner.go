@@ -5,6 +5,7 @@ import (
 	"crypto/ecdsa"
 	"errors"
 	"fmt"
+	"io"
 	"math/big"
 	"sort"
 	"strings"
@@ -27,6 +28,7 @@ type Config struct {
 	Hub         common.Address
 	OperatorKey *ecdsa.PrivateKey
 	BridgeKey   *ecdsa.PrivateKey
+	OldKey      *ecdsa.PrivateKey // the bridge key before this one; may be nil
 	StateDir    string
 	RPCs        []RPC  // the operator's own BNB RPCs; empty = the shared list on the hub
 	RPCChainID  uint64 // the chain those RPCs are for
@@ -38,8 +40,13 @@ type Config struct {
 
 	Payee common.Address // who gets this validator's fees; zero = the operator address
 
+	// Unpayable knows SteemVM's system accounts, which can't be paid.
+	Unpayable func(common.Address) bool
+	// In is where a command reads the operator's answer.
+	In io.Reader
+
 	Messenger        bool
-	MessengerMaxCost *big.Int // most BNB to spend per day, in wei
+	MessengerMaxCost *big.Int // most BNB to spend per day on transfers, in wei; as much again on the rest
 
 	Interval       time.Duration // pass over SteemVM
 	RemoteInterval time.Duration // pass over BNB
@@ -68,6 +75,7 @@ type Runner struct {
 	cfg      Config
 	log      Logger
 	hub      *Hub
+	old      *Hub // the same with the previous bridge key; nil if there is none
 	remote   *Remote
 	operator common.Address
 	store    *store
@@ -89,13 +97,15 @@ type Runner struct {
 	logged map[string]time.Time
 
 	age        time.Duration // of the own node's newest block
+	blockAt    time.Time     // when that was made
 	withdrawAt time.Time     // when all open transfers were last read
 	actionsAt  time.Time     // and all open votes
 	suspects   suspicions
-	lost       map[string]int // payouts that failed on chain
+	agreedAt   time.Time // when two providers last said the same about BNB
 
 	messengerMu sync.Mutex
 	shared      messengerView
+	unpaid      map[common.Address]unpaid // returns, by BNB contract
 }
 
 // track follows the BNB contract.
@@ -112,6 +122,13 @@ type track struct {
 type backoff struct {
 	until time.Time
 	wait  time.Duration
+}
+
+// longer waits twice as long as the last time, up to an hour.
+func (b backoff) longer(first time.Duration) backoff {
+	b.wait = min(max(first, 2*b.wait), time.Hour)
+	b.until = time.Now().Add(b.wait)
+	return b
 }
 
 func New(ctx context.Context, cfg Config, log Logger) (*Runner, error) {
@@ -134,17 +151,28 @@ func New(ctx context.Context, cfg Config, log Logger) (*Runner, error) {
 	if cfg.Turn == 0 {
 		cfg.Turn = DefaultTurn(hub.RemoteChainID)
 	}
+	var old *Hub
+	if cfg.OldKey != nil && !cfg.OldKey.Equal(cfg.BridgeKey) {
+		if old, err = OpenHub(ctx, cfg.NodeEVM, cfg.Hub, cfg.OldKey); err != nil {
+			return nil, err
+		}
+	}
 	st, err := openStore(cfg.StateDir, hub.Addr)
 	if err != nil {
 		return nil, err
 	}
 	r := &Runner{
+		old: old, agreedAt: time.Now(), unpaid: map[common.Address]unpaid{},
 		cfg: cfg, log: log, hub: hub, store: st,
 		operator:       crypto.PubkeyToAddress(cfg.OperatorKey.PublicKey),
-		remote:         NewRemote(hub.RemoteChainID, hub.Self),
+		remote:         NewRemote(hub.RemoteChainID, orderOf(cfg.BridgeKey)),
 		nextWithdrawal: max(1, st.s.Withdrawal), openWithdraw: map[uint64]Withdrawal{},
 		nextAction: max(1, st.s.Action), openActions: map[uint64]Action{},
-		done: map[string]common.Hash{}, retry: map[string]backoff{}, suspects: suspicions{}, lost: map[string]int{}, logged: map[string]time.Time{},
+		done: map[string]common.Hash{}, retry: map[string]backoff{}, suspects: suspicions{}, logged: map[string]time.Time{},
+	}
+	r.remote.onWarn = func(about, msg string, err error) { r.logEvery("remote "+about+msg, 30*time.Minute, msg, err) }
+	for minter, ns := range st.s.Unpaid {
+		r.expectPayouts(common.HexToAddress(minter), ns...)
 	}
 	return r, nil
 }
@@ -158,7 +186,7 @@ func (r *Runner) Run(ctx context.Context) error {
 	}
 	var wg sync.WaitGroup
 	defer wg.Wait()
-	for _, loop := range []func(context.Context){r.runMessenger, r.runFees} {
+	for _, loop := range []func(context.Context){r.runMessenger, r.runFees, r.runPayouts} {
 		wg.Add(1)
 		go func() {
 			defer wg.Done()
@@ -174,8 +202,12 @@ func (r *Runner) Run(ctx context.Context) error {
 				rpcAt = time.Now()
 			}
 		}
-		if err := r.pass(ctx, &remoteAt); err != nil && ctx.Err() == nil {
+		start := time.Now()
+		if err := guarded(func() error { return r.pass(ctx, &remoteAt) }); err != nil && ctx.Err() == nil {
 			r.logEvery("pass", 30*time.Second, "bridge pass failed", err)
+		}
+		if took := time.Since(start); took > 2*time.Minute {
+			r.logEvery("slow", 10*time.Minute, "bridge: this validator's node is slow", fmt.Errorf("one round of duties took %s", took.Round(time.Second)))
 		}
 		if !sleep(ctx, r.cfg.Interval) {
 			r.log.Info("bridge stopped")
@@ -205,8 +237,8 @@ func (r *Runner) logEvery(key string, d time.Duration, msg string, err error) {
 	r.log.Error(msg, "err", err)
 }
 
-// pass runs every duty once. One failing duty never stops the others.
-func (r *Runner) pass(ctx context.Context, remoteAt *time.Time) error {
+// refresh reads the bridge's state on SteemVM.
+func (r *Runner) refresh(ctx context.Context) error {
 	v, err := r.hub.View(ctx)
 	if err != nil {
 		return err
@@ -217,27 +249,49 @@ func (r *Runner) pass(ctx context.Context, remoteAt *time.Time) error {
 	}
 	r.view, r.tokens = v, tokens
 	r.shareView(v, tokens)
-	if v.Retired {
-		return errors.New("the hub is retired")
-	}
 	if r.age, err = r.hub.Age(ctx); err != nil {
 		return err
+	}
+	r.blockAt = time.Now().Add(-r.age)
+	return nil
+}
+
+// pass runs every duty once. One failing duty never stops the others, and between two
+// duties it looks at BNB again if it's time: nothing may hold the alarm up.
+func (r *Runner) pass(ctx context.Context, remoteAt *time.Time) error {
+	if err := r.refresh(ctx); err != nil {
+		return err
+	}
+	if r.view.Retired {
+		return errors.New("the hub is retired")
 	}
 	step := func(name string, f func(context.Context) error) {
 		if ctx.Err() != nil {
 			return
 		}
-		if err := f(ctx); err != nil && ctx.Err() == nil {
+		if err := guarded(func() error { return f(ctx) }); err != nil && ctx.Err() == nil {
 			r.logEvery("step "+name, 30*time.Second, "bridge: "+name+" failed", err)
 		}
 	}
-	remoteDue := time.Since(*remoteAt) >= r.cfg.RemoteInterval
-	if v.started() && r.store.alarm() != "" { // pausing comes before everything else
+	looked := false
+	look := func() {
+		if time.Since(*remoteAt) >= r.cfg.RemoteInterval {
+			*remoteAt, looked = time.Now(), true
+			step("reading BNB", r.readBNB)
+		}
+	}
+	started := r.view.started()
+	if started && r.store.alarmNow() != "" { // pausing comes before everything else
 		step("reading actions", r.readActions)
 		step("voting to pause", r.votePause)
-		if remoteDue {
-			*remoteAt = time.Now()
-			step("reading BNB", r.readBNB)
+		look()
+		// Stolen keys are replaced while the bridge is paused: a new key, and a set with it.
+		if r.view.Paused && r.age <= nodeTooOld {
+			step("registering the bridge key", r.ensureRegistered)
+			step("signing a set update", r.signSet)
+			if looked {
+				step("confirming a set update", r.confirmSet)
+			}
 		}
 		return nil
 	}
@@ -245,34 +299,55 @@ func (r *Runner) pass(ctx context.Context, remoteAt *time.Time) error {
 		return fmt.Errorf("this validator's node is %s behind (or this machine's clock is wrong): waiting", r.age.Round(time.Second))
 	}
 	step("registering the bridge key", r.ensureRegistered)
-	if !v.started() {
+	if !started {
 		return nil
 	}
-	if remoteDue {
-		*remoteAt = time.Now()
-		step("reading BNB", r.readBNB)
-	}
+	look()
 	step("reading actions", r.readActions)
 	if r.store.alarm() != "" {
 		step("voting to pause", r.votePause)
 		return nil
 	}
 	step("reading transfers", r.readWithdrawals)
-	if !v.canSign(r.hub.Self) {
+	step("signing a set update", r.signSet)
+	if !r.view.canSign(r.hub.Self) {
 		r.logEvery("member", 10*time.Minute, "bridge idle", fmt.Errorf("bridge key %s isn't in the validator set yet; it joins with the next set update", r.hub.Self))
 		return nil
 	}
-	step("signing a set update", r.signSet)
-	step("signing actions", r.signActions)
-	step("signing transfers", r.signWithdrawals)
-	if remoteDue {
-		step("confirming a set update", r.confirmSet)
-		step("confirming returns", r.confirmReturns)
-		step("confirming deliveries", r.confirmDeliveries)
-		step("confirming actions", r.confirmActions)
+	type duty struct {
+		name string
+		f    func(context.Context) error
 	}
-	step("paying returns", r.payReturns)
+	duties := []duty{{"signing actions", r.signActions}, {"signing transfers", r.signWithdrawals}}
+	if looked {
+		duties = append(duties, duty{"confirming a set update", r.confirmSet}, duty{"confirming returns", r.confirmReturns},
+			duty{"confirming deliveries", r.confirmDeliveries}, duty{"confirming actions", r.confirmActions})
+	}
+	for _, d := range duties {
+		step(d.name, d.f)
+		if time.Since(*remoteAt) < max(r.cfg.RemoteInterval, r.cfg.Interval) {
+			continue
+		}
+		if err := r.refresh(ctx); err != nil {
+			return err
+		}
+		if look(); r.store.alarm() != "" || r.age > nodeTooOld || r.view.Retired {
+			return nil // the next pass is about that
+		}
+	}
 	step("saving", r.save)
+	return nil
+}
+
+// voter is this validator in the active set: with its key, or with the one before it
+// until the new one is in the set. Nil if it has no weight there.
+func (r *Runner) voter(v *View) *Hub {
+	switch {
+	case v.member(r.hub.Self):
+		return r.hub
+	case r.old != nil && v.member(r.old.Self):
+		return r.old
+	}
 	return nil
 }
 
@@ -412,15 +487,19 @@ func (r *Runner) signSet(ctx context.Context) error {
 	if v.PendingHash == (common.Hash{}) || v.Pending.Nonce != v.Active.Nonce+1 || !r.todo(key) {
 		return nil
 	}
+	h := r.voter(v) // only the active set's signatures count
+	if h == nil {
+		return nil
+	}
 	if err := r.checkSet(ctx, v.Pending); err != nil {
 		r.fail(key, 30*time.Second)
 		return fmt.Errorf("not signing set %d: %w", v.Pending.Nonce, err)
 	}
-	sig, err := SignDigest(r.cfg.BridgeKey, Digest(v.Domain, HashSet(v.Pending.set())))
+	sig, err := SignDigest(h.key, Digest(v.Domain, HashSet(v.Pending.set())))
 	if err != nil {
 		return err
 	}
-	return r.report(key, r.hub.Send(ctx, &hubABI, r.hub.Addr, "signSet", [32]byte(v.PendingHash), sig),
+	return r.report(key, h.Send(ctx, &hubABI, r.hub.Addr, "signSet", [32]byte(v.PendingHash), sig),
 		"bridge: signed a validator-set update", "nonce", v.Pending.Nonce)
 }
 
@@ -429,7 +508,7 @@ func (r *Runner) checkSet(ctx context.Context, s SetData) error {
 	// The state before and after the block it was made in, and as it is now: the node
 	// may not keep state that old.
 	for _, at := range []*big.Int{bigU(s.Height), bigU(s.Height - 1), nil} {
-		stakes, err := r.hub.StakesAt(ctx, at)
+		stakes, err := r.hub.StakesAt(ctx, at, s)
 		if err == nil {
 			err = checkWeights(s, stakes)
 		}
@@ -483,8 +562,12 @@ func (r *Runner) announceUpgrades(ctx context.Context) {
 			fmt.Errorf("%s gets the code %s from %s on", target, code, at.UTC().Format(time.DateTime+" MST")))
 	}
 	for n, a := range r.openActions {
-		if a.Kind != KindUpgradeLocal || a.PassedAt == 0 || a.CreatedAt <= r.view.PausedAt {
+		if a.Kind != KindUpgradeLocal || a.PassedAt == 0 || a.CreatedAt <= r.view.PausedAt || replaced(n, a, r.openActions) {
 			continue
+		}
+		now, err := read1[common.Address](ctx, r.hub.c, &proxyABI, a.Target, nil, "currentCode")
+		if err == nil && now == common.BigToAddress(a.Value) {
+			continue // a vote that stopped another one
 		}
 		wait, err := votesRead[*big.Int](ctx, r.hub, "upgradeDelay")
 		if err != nil {
@@ -495,9 +578,26 @@ func (r *Runner) announceUpgrades(ctx context.Context) {
 	r.messengerMu.Lock()
 	b := r.shared.bnb
 	r.messengerMu.Unlock()
-	if b != nil && b.Upgrade.ReadyAt != 0 {
+	if b != nil && b.Upgrade.ReadyAt != 0 && !r.upgradeEnded(b.Upgrade, r.view, r.openActions) {
 		warn(fmt.Sprintf("BNB %d", b.Upgrade.Nonce), b.Upgrade.Target, b.Upgrade.Code, unix(b.Upgrade.ReadyAt))
 	}
+}
+
+// replaced reports whether a newer vote about the same thing has passed.
+func replaced(n uint64, a Action, actions map[uint64]Action) bool {
+	for m, b := range actions {
+		if m > n && b.PassedAt != 0 && actionGroup(b.Kind, b.Target) == actionGroup(a.Kind, a.Target) {
+			return true
+		}
+	}
+	return false
+}
+
+// upgradeEnded reports whether SteemVM's validators have ended an upgrade that still
+// waits on BNB, by a pause or by a newer vote that's on its way.
+func (r *Runner) upgradeEnded(u nextUpgrade, v *View, actions map[uint64]Action) bool {
+	a := Action{Kind: KindUpgradeRemote, Target: u.Target}
+	return u.Nonce>>32 <= v.PausedAt || replaced(numberOf(u.Nonce), a, actions)
 }
 
 func unix(t uint64) time.Time { return time.Unix(int64(t), 0) } //nolint:gosec // block times fit
@@ -570,7 +670,11 @@ func SignAction(ctx context.Context, h *Hub, key *ecdsa.PrivateKey, domain commo
 	if err != nil {
 		return err
 	}
-	return h.Send(ctx, &hubABI, h.Addr, "signAction", bigU(n), sig)
+	spare := uint64(250_000)
+	if a.Kind == KindPause { // the last signature also ends every raise, token by token
+		spare = 1_500_000
+	}
+	return h.sendGas(ctx, spare, &hubABI, h.Addr, "signAction", bigU(n), sig)
 }
 
 // openVote finds the vote about a change that still collects signatures or
@@ -654,6 +758,9 @@ func (r *Runner) readBNB(ctx context.Context) error {
 		if errors.Is(err, errDisagree) {
 			r.log.Error("bridge: BNB RPC providers contradict each other, waiting", "providers", strings.Join(names, ", "))
 		}
+		if current {
+			r.watchAgreement(err == nil && a.view() != nil)
+		}
 		if err != nil {
 			errs = append(errs, err)
 			continue
@@ -661,17 +768,18 @@ func (r *Runner) readBNB(ctx context.Context) error {
 		t.last, t.lastAt = a, time.Now()
 		if current {
 			r.shareBNB(t.minter, a.view())
-		}
-		if current && r.store.alarm() == "" {
+			before := r.store.alarm()
 			if err := r.checkHealth(ctx, t, a); err != nil {
 				errs = append(errs, err)
 			}
-			if r.store.alarm() != "" {
+			if before == "" && r.store.alarm() != "" {
 				return errors.Join(errs...)
 			}
 		}
 		for k, x := range a.Returns {
-			t.returns[t.cur.Return+uint64(k)] = x //nolint:gosec // small
+			n := t.cur.Return + uint64(k) //nolint:gosec // small
+			t.returns[n] = x
+			r.expectPayouts(t.minter, n)
 		}
 		t.cur.Return += uint64(len(a.Returns))
 		for k, x := range a.Deliveries {
@@ -682,22 +790,38 @@ func (r *Runner) readBNB(ctx context.Context) error {
 	return errors.Join(errs...)
 }
 
+// watchAgreement tells the operator when BNB can't be judged for a while: nobody would
+// notice otherwise that the alarm is off.
+func (r *Runner) watchAgreement(agree bool) {
+	if agree {
+		r.agreedAt = time.Now()
+	} else if blind := time.Since(r.agreedAt); blind > time.Minute {
+		r.logEvery("blind", 5*time.Minute, "BRIDGE: this oracle can't tell what happens on BNB, so it couldn't notice a theft",
+			fmt.Errorf("no two RPC providers have said the same for %s", blind.Round(time.Second)))
+	}
+}
+
 // checkHealth compares both chains. More wrapped tokens than are locked on the
 // token's home chain, a delivery nobody asked for, or a validator set or an
 // unpause SteemVM doesn't know means someone else signs with our keys or a
 // contract is broken: stop signing at once and vote to pause. A single reading
 // proves nothing: this node may be behind, or a payout lands between two reads.
+// During an alarm it writes down everything that's wrong, for the operator to accept.
 func (r *Runner) checkHealth(ctx context.Context, t *track, a *agreed) error {
 	for _, d := range a.Recent {
-		if !d.Id.IsUint64() {
-			return r.alarm(r.unasked(ctx, d)) // there can't be such an id
+		if !d.Id.IsUint64() { // there can't be such an id
+			key, p := "delivery "+d.Id.String(), problem{Why: r.unasked(ctx, d)}
+			if r.store.accepted(key, p) {
+				continue
+			}
+			return r.alarm(map[string]problem{key: p}, p.Why)
 		}
 		t.doubt[d.Id.Uint64()] = d
 	}
 	if r.age > nodeNotSecure {
 		return nil // it may not know yet what BNB already has
 	}
-	problems := map[string]string{}
+	problems := map[string]problem{}
 	ids := sortedKeys(t.doubt)
 	list, err := r.hub.Withdrawals(ctx, ids) // newer than the BNB read
 	if err != nil {
@@ -706,7 +830,10 @@ func (r *Runner) checkHealth(ctx context.Context, t *track, a *agreed) error {
 	for i, w := range list {
 		d := t.doubt[ids[i]]
 		if w.Amount.Sign() == 0 || w.Asset != d.Asset || w.To != d.To || w.Amount.Cmp(d.Amount) != 0 {
-			problems["delivery "+d.Id.String()] = r.unasked(ctx, d)
+			key, p := "delivery "+d.Id.String(), problem{Why: r.unasked(ctx, d)}
+			if problems[key] = p; r.store.accepted(key, p) {
+				delete(t.doubt, ids[i])
+			}
 		} else {
 			delete(t.doubt, ids[i])
 		}
@@ -717,30 +844,34 @@ func (r *Runner) checkHealth(ctx context.Context, t *track, a *agreed) error {
 			return err
 		}
 		over, wrong := 0, 0
-		var there *big.Int
+		var there, missing *big.Int
+		var other common.Address
 		for _, s := range a.States {
 			x := s.asset(id)
 			if x == nil { // that provider is behind
 				continue
 			}
-			there = x.Amount
 			if x.Token != row.RemoteToken {
 				wrong++
+				other = x.Token
 			}
 			minted, locked := x.Amount, here
 			if row.Info.ChainId == r.hub.RemoteChainID {
 				minted, locked = here, x.Amount
 			}
-			if minted.Cmp(locked) > 0 {
+			if short := new(big.Int).Sub(minted, locked); short.Sign() > 0 {
 				over++
+				if missing == nil || short.Cmp(missing) < 0 { // what two of them say at least
+					missing, there = short, x.Amount
+				}
 			}
 		}
 		if over >= 2 {
-			problems[fmt.Sprintf("supply %d", id)] = fmt.Sprintf("more %s was minted than is locked: %s on SteemVM, %s on BNB", row.Info.Symbol,
-				UnitsOf(here, row.Info.Decimals), UnitsOf(there, row.Info.Decimals))
+			problems[fmt.Sprintf("supply %d", id)] = problem{fmt.Sprintf("more %s was minted than is locked: %s on SteemVM, %s on BNB", plain(row.Info.Symbol),
+				UnitsOf(here, row.Info.Decimals), UnitsOf(there, row.Info.Decimals)), missing}
 		}
 		if wrong >= 2 {
-			problems[fmt.Sprintf("contract %d", id)] = fmt.Sprintf("BNB uses another contract for %s than SteemVM's list", row.Info.Symbol)
+			problems[fmt.Sprintf("contract %d %s", id, other)] = problem{Why: fmt.Sprintf("BNB uses another contract for %s than SteemVM's list: %s", plain(row.Info.Symbol), other)}
 		}
 	}
 	if b := a.view(); b != nil {
@@ -749,25 +880,34 @@ func (r *Runner) checkHealth(ctx context.Context, t *track, a *agreed) error {
 			return err
 		}
 		if active {
-			problems["set"] = fmt.Sprintf("BNB uses the validator set %s, which SteemVM never made", b.SetHash)
+			problems["set "+b.SetHash.Hex()] = problem{Why: fmt.Sprintf("BNB uses the validator set %s, which SteemVM never made", b.SetHash)}
 		}
 		if queued {
-			problems["next set"] = fmt.Sprintf("the validator set %s waits on BNB, which SteemVM never made", common.Hash(b.Next.Hash))
+			next := common.Hash(b.Next.Hash)
+			problems["next set "+next.Hex()] = problem{Why: fmt.Sprintf("the validator set %s waits on BNB, which SteemVM never made", next)}
 		}
 		if strange, err := strangeUpgrade(b, r.vote(ctx)); err != nil {
 			return err
 		} else if strange {
-			problems["upgrade"] = fmt.Sprintf("new code %s for %s waits on BNB, which SteemVM's validators didn't vote for", b.Upgrade.Code, b.Upgrade.Target)
+			problems[fmt.Sprintf("upgrade %d %s", b.Upgrade.Nonce, b.Upgrade.Code)] = problem{Why: fmt.Sprintf("new code %s for %s waits on BNB, which SteemVM's validators didn't vote for", b.Upgrade.Code, b.Upgrade.Target)}
 		}
 		if strangeUnpause(r.view, b) {
-			problems["unpause"] = "BNB was unpaused, but SteemVM's validators didn't vote for that"
+			problems[fmt.Sprintf("unpause %d", b.LastPause)] = problem{Why: "BNB was unpaused, but SteemVM's validators didn't vote for that"}
 		}
 	}
-	if why := r.suspects.look(problems); why != "" {
-		return r.alarm(why)
+	if r.store.alarm() != "" {
+		return r.store.recordProblems(problems)
+	}
+	for key, p := range problems {
+		if r.store.accepted(key, p) {
+			delete(problems, key)
+		}
+	}
+	if why := r.suspects.look(problems, r.blockAt); why != "" {
+		return r.alarm(problems, why)
 	}
 	for _, p := range problems {
-		r.logEvery("suspect", 30*time.Second, "bridge: something looks wrong, checking again", errors.New(p))
+		r.logEvery("suspect", 30*time.Second, "bridge: something looks wrong, checking again", errors.New(p.Why))
 	}
 	return nil
 }
@@ -798,15 +938,17 @@ func (h *Hub) held(ctx context.Context, asset uint32, t TokenRow) (*big.Int, err
 	return custodyRead[*big.Int](ctx, h, "locked", asset)
 }
 
-func (r *Runner) alarm(why string) error {
+func (r *Runner) alarm(problems map[string]problem, why string) error {
 	r.log.Error("BRIDGE ALARM: signing stopped, voting to pause", "reason", why)
-	return r.store.update(func(s *savedState) { s.Alarm = why })
+	r.suspects = suspicions{}
+	return r.store.update(func(s *savedState) { s.Alarm, s.Problems = why, problems })
 }
 
 // votePause joins the open pause vote, or starts one, until both sides stand
 // still.
 func (r *Runner) votePause(ctx context.Context) error {
-	if !r.view.member(r.hub.Self) {
+	h := r.voter(r.view)
+	if h == nil {
 		return nil
 	}
 	r.messengerMu.Lock()
@@ -824,16 +966,30 @@ func (r *Runner) votePause(ctx context.Context) error {
 		}
 		strange = strange || code
 	}
-	if !pauseWanted(r.view, b, strange, r.openActions, time.Now()) || !r.ready("pause") {
+	if !r.ready("pause") {
 		return nil
 	}
-	// Signed already and still collecting: the others have to act now.
-	for n, a := range r.openActions {
-		if a.Kind == KindPause && a.PassedAt == 0 && r.done[pauseKey(r.view, n)] == r.view.ActiveHash {
+	n, a, signed := pauseVote(r.view, r.openActions, time.Now(), func(n uint64) bool { return r.done[pauseKey(r.view, n)] == r.view.ActiveHash })
+	// One that passed is signed too until it's on BNB: that chain may still hold a set in
+	// which the signatures so far weigh too little.
+	wanted := pauseWanted(r.view, b, strange, r.openActions, time.Now())
+	if signed || (n == 0 && !wanted) || (a.PassedAt == 0 && !wanted) {
+		return nil
+	}
+	if filled, err := h.Refill(ctx, r.cfg.OperatorKey); err != nil {
+		r.logEvery("refill", time.Minute, "bridge: the bridge key has no STEEM to vote with, and the operator address couldn't send any", err)
+	} else if filled {
+		r.log.Info("bridge: sent the bridge key STEEM for its pause vote", "from", r.operator, "amount", Units(refill))
+	}
+	var err error
+	if n != 0 {
+		if err = SignAction(ctx, h, h.key, r.view.Domain, n, a); isRevert(err, "Expired") {
+			r.mark(pauseKey(r.view, n)) // it no longer counts
 			return nil
 		}
+	} else {
+		n, _, err = Vote(ctx, h, h.key, r.view, KindPause, common.Address{}, new(big.Int))
 	}
-	n, _, err := Vote(ctx, r.hub, r.cfg.BridgeKey, r.view, KindPause, common.Address{}, new(big.Int))
 	if err != nil && !isRevert(err, "AlreadyDone") {
 		r.retry["pause"] = backoff{until: time.Now().Add(3 * time.Second)}
 		return err
@@ -871,6 +1027,11 @@ func (r *Runner) confirmSet(ctx context.Context) error {
 func (r *Runner) confirmReturns(ctx context.Context) error {
 	var errs []error
 	for _, t := range r.tracks {
+		for n := range t.returns {
+			if r.settledReturn(t.minter, n) {
+				delete(t.returns, n)
+			}
+		}
 		var facts []ReturnFact
 		var keys []string
 		var ns []uint64
@@ -926,6 +1087,10 @@ func (r *Runner) confirmDeliveries(ctx context.Context) error {
 				continue
 			}
 			if w.Asset != d.Asset || w.To != d.To || w.Amount.Cmp(d.Amount) != 0 {
+				if r.store.accepted("delivery "+d.Id.String(), problem{}) {
+					delete(t.deliver, at[i]) // stolen, and the operator knows
+					continue
+				}
 				r.logEvery("differs", time.Minute, "bridge: not confirming a delivery", errors.New(r.unasked(ctx, d))) // checkHealth raises the alarm
 				continue
 			}
@@ -991,7 +1156,7 @@ func (r *Runner) checkAdded(ctx context.Context, asset uint32, states []*remoteS
 		}
 	}
 	if same < 2 {
-		return fmt.Errorf("%s (token %d) should be at %s on BNB, but %d of %d providers show that", info.Symbol, asset, want, same, len(states))
+		return fmt.Errorf("%s (token %d) should be at %s on BNB, but %d of %d providers show that", plain(info.Symbol), asset, want, same, len(states))
 	}
 	return nil
 }
@@ -1018,70 +1183,6 @@ func confirmBatch[T any](ctx context.Context, r *Runner, spare uint64, method, m
 	return errors.Join(errs...)
 }
 
-// payReturns sends finalized returns to their recipients. The oracle that
-// completed the 7500 goes first; the others follow one by one.
-func (r *Runner) payReturns(ctx context.Context) error {
-	if r.view.Paused {
-		return nil
-	}
-	var errs []error
-	for _, t := range r.tracks {
-		ns := firstN(sortedKeys(t.returns), manyOpen)
-		list, err := r.hub.ReturnStates(ctx, t.minter, ns)
-		if err != nil {
-			return err
-		}
-		sent := 0
-		for i, st := range list {
-			n := ns[i]
-			key := fmt.Sprintf("pay %s %d", t.minter, n)
-			if st.Paid {
-				delete(t.returns, n)
-				delete(r.lost, key)
-				continue
-			}
-			if st.FinalizedAt == 0 || sent == batchSize {
-				continue
-			}
-			order := rankFirst(r.view.Active.Signers, key, st.FinalizedBy)
-			if !r.ready(key) || time.Since(unix(st.FinalizedAt)) < r.cfg.Turn*time.Duration(indexOf(order, r.hub.Self)) {
-				continue
-			}
-			err := r.hub.PayOut(ctx, t.minter, n)
-			var onChain *OnChainError
-			switch {
-			case err == nil:
-				sent++
-				r.log.Info("bridge: paid a return", "number", n, "to", st.To, "amount", r.hub.Amount(ctx, st.Asset, st.Amount))
-				delete(t.returns, n)
-			case isRevert(err, "AlreadyDone"):
-				delete(t.returns, n)
-			case errors.Is(err, errReserve):
-				r.logEvery("reserve", 10*time.Minute, "bridge: no payouts from this validator", err)
-				return errors.Join(errs...)
-			case isRevert(err, "DailyLimitExceeded"):
-				r.fail(key, time.Minute)
-				r.logEvery(key, time.Hour, "bridge: a payout waits for the daily limit", err)
-			case errors.As(err, &onChain): // it cost gas, so a recipient must not be able to repeat that
-				if r.lost[key]++; r.lost[key] < maxLost {
-					r.fail(key, 5*time.Minute)
-				} else {
-					r.retry[key] = backoff{until: time.Now().Add(24 * time.Hour)}
-				}
-				errs = append(errs, fmt.Errorf("return %d to %s: %w", n, st.To, err))
-			default: // e.g. a token that refuses the recipient: keep trying, ever more rarely
-				r.fail(key, 30*time.Second)
-				errs = append(errs, fmt.Errorf("return %d to %s: %w", n, st.To, err))
-			}
-		}
-	}
-	return errors.Join(errs...)
-}
-
-// maxLost is how many failed payouts of one return this validator pays for before
-// it tries only once a day.
-const maxLost = 3
-
 // save remembers where to resume: before the oldest thing still open.
 func (r *Runner) save(context.Context) error {
 	w, a := r.nextWithdrawal, r.nextAction
@@ -1102,7 +1203,8 @@ func (r *Runner) save(context.Context) error {
 		}
 		m[t.minter.Hex()] = c
 	}
-	return r.store.update(func(s *savedState) { s.Withdrawal, s.Action, s.Minters = w, a, m })
+	open := r.unpaidNumbers()
+	return r.store.update(func(s *savedState) { s.Withdrawal, s.Action, s.Minters, s.Unpaid = w, a, m, open })
 }
 
 // ------------------------------------------------------------------ bookkeeping
@@ -1122,12 +1224,7 @@ func (r *Runner) mark(keys ...string) {
 func (r *Runner) ready(key string) bool { return time.Now().After(r.retry[key].until) }
 
 // fail waits before trying again: twice as long each time, up to an hour.
-func (r *Runner) fail(key string, first time.Duration) {
-	b := r.retry[key]
-	b.wait = min(max(first, 2*b.wait), time.Hour)
-	b.until = time.Now().Add(b.wait)
-	r.retry[key] = b
-}
+func (r *Runner) fail(key string, first time.Duration) { r.retry[key] = r.retry[key].longer(first) }
 
 // report handles the outcome of one report: done, already done, or try later.
 func (r *Runner) report(key string, err error, msg string, kv ...any) error {
@@ -1219,7 +1316,7 @@ func ParseLimitOf(s string, decimals uint8) (*big.Int, error) {
 // ParseUnitsOf does so for any number of decimals.
 func ParseUnitsOf(s string, decimals uint8) (*big.Int, error) {
 	whole, frac, _ := strings.Cut(strings.TrimSpace(s), ".")
-	if whole == "" || len(frac) > int(decimals) {
+	if whole == "" || len(frac) > int(decimals) || strings.Trim(whole+frac, "0123456789") != "" {
 		return nil, fmt.Errorf("%q is not an amount with up to %d decimals", s, decimals)
 	}
 	v, ok := new(big.Int).SetString(whole+frac+strings.Repeat("0", int(decimals)-len(frac)), 10)
@@ -1232,10 +1329,13 @@ func ParseUnitsOf(s string, decimals uint8) (*big.Int, error) {
 // RunForever starts the bridge and keeps trying while the node isn't ready yet.
 func RunForever(ctx context.Context, cfg Config, log Logger) {
 	for {
-		r, err := New(ctx, cfg, log)
-		if err == nil {
-			err = r.Run(ctx)
-		}
+		err := guarded(func() error {
+			r, err := New(ctx, cfg, log)
+			if err != nil {
+				return err
+			}
+			return r.Run(ctx)
+		})
 		if ctx.Err() != nil {
 			return
 		}

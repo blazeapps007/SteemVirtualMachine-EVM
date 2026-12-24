@@ -10,12 +10,15 @@ import (
 	"strconv"
 	"strings"
 	"syscall"
+	"time"
 
 	"cosmossdk.io/log/v2"
 	cryptotypes "github.com/cosmos/cosmos-sdk/crypto/types"
+	sdk "github.com/cosmos/cosmos-sdk/types"
 	"github.com/ethereum/go-ethereum/common"
 	"github.com/ethereum/go-ethereum/crypto"
 
+	"steemvm/app"
 	"steemvm/oracle/go/evmbridge"
 	"steemvm/oracle/go/relayer"
 )
@@ -25,12 +28,14 @@ import (
 //	ORACLE_BRIDGE_ENABLED           "true" to run it (default false)
 //	ORACLE_BRIDGE_HUB               the SvmBridgeHub address on SteemVM
 //	ORACLE_BRIDGE_KEY               its own private key; made and kept in the state dir if empty
+//	ORACLE_BRIDGE_KEY_OLD           the one before it, if you replaced ORACLE_BRIDGE_KEY: signs until the new one counts
 //	ORACLE_NODE_EVM_RPC             the validator's own node, EVM JSON-RPC (default http://steemvm:8545)
 //	ORACLE_EVM_RPCS_<chain id>      own RPC addresses instead of the shared list on the hub
 //	ORACLE_BRIDGE_PAYEE             who gets this validator's bridge fees (default the operator address)
 //	ORACLE_BRIDGE_COIN_PRICE        STEEM per BNB, for test networks; empty = ask ORACLE_PRICE_SOURCE
 //	ORACLE_MESSENGER_ENABLED        "true" to also deliver transfers to BNB (default false)
-//	ORACLE_MESSENGER_MAX_BNB_PER_DAY most BNB to spend on gas per day (default 0.01)
+//	ORACLE_MESSENGER_MAX_BNB_PER_DAY most BNB to spend per day on transfers whose fee doesn't cover the gas, and as
+//	                                much again on validator sets and votes (default 0.01)
 func bridgeConfig(stateDir string, prices relayer.ExternalPriceClient) (evmbridge.Config, error) {
 	cfg := evmbridge.Config{
 		NodeEVM: envOr("ORACLE_NODE_EVM_RPC", "http://steemvm:8545"), StateDir: stateDir,
@@ -69,6 +74,10 @@ func bridgeConfig(stateDir string, prices relayer.ExternalPriceClient) (evmbridg
 	if cfg.BridgeKey, _, err = evmbridge.BridgeKey(os.Getenv("ORACLE_BRIDGE_KEY"), stateDir); err != nil {
 		return cfg, err
 	}
+	if cfg.OldKey, err = evmbridge.PreviousBridgeKey(os.Getenv("ORACLE_BRIDGE_KEY_OLD"), stateDir); err != nil {
+		return cfg, err
+	}
+	cfg.Unpayable, cfg.In = unpayable(), os.Stdin
 	if cfg.BridgeKey.Equal(cfg.OperatorKey) {
 		return cfg, errors.New("ORACLE_BRIDGE_KEY must not be the operator key: they would share one account sequence with the price votes")
 	}
@@ -109,13 +118,24 @@ func bridgeConfig(stateDir string, prices relayer.ExternalPriceClient) (evmbridg
 	return cfg, nil
 }
 
+// unpayable tells which addresses SteemVM never pays: the system accounts.
+func unpayable() func(common.Address) bool {
+	blocked := app.BlockedAddresses()
+	return func(a common.Address) bool { return blocked[sdk.AccAddress(a[:]).String()] }
+}
+
 // coinPrice asks the price source this oracle already uses how much STEEM one BNB is
 // worth. It's the backup for the prices on chain. Nil if there is no source.
 func coinPrice(prices relayer.ExternalPriceClient) func() (float64, error) {
 	if prices == nil {
 		return nil
 	}
-	return func() (float64, error) {
+	return func() (price float64, err error) {
+		defer func() { // a decimal overflows on an absurd price
+			if p := recover(); p != nil {
+				err = fmt.Errorf("the price source's answer makes no sense: %v", p)
+			}
+		}()
 		usd, err := prices.FetchUSDPrices([]string{"BNB", "STEEM"})
 		if err != nil {
 			return 0, err
@@ -129,19 +149,32 @@ func coinPrice(prices relayer.ExternalPriceClient) func() (float64, error) {
 }
 
 // startBridge runs the bridge beside the Steem relayer when ORACLE_BRIDGE_ENABLED is
-// true. A wrong setting stops the oracle from starting; an unreachable node
-// doesn't, and is retried.
-func startBridge(ctx context.Context, logger log.Logger, stateDir string, prices relayer.ExternalPriceClient) error {
+// true. Nothing that's wrong with it, a setting or a damaged file, may stop the price
+// votes and attestations: it's logged again and again instead.
+func startBridge(ctx context.Context, logger log.Logger, stateDir string, prices relayer.ExternalPriceClient) {
 	enabled, err := envBool("ORACLE_BRIDGE_ENABLED", false)
-	if err != nil || !enabled {
-		return err
+	if err == nil && !enabled {
+		return
 	}
-	cfg, err := bridgeConfig(stateDir, prices)
-	if err != nil {
-		return err
+	var cfg evmbridge.Config
+	if err == nil {
+		cfg, err = bridgeConfig(stateDir, prices)
 	}
-	go evmbridge.RunForever(ctx, cfg, logger.With("module", "evm-bridge"))
-	return nil
+	logger = logger.With("module", "evm-bridge")
+	if err == nil {
+		go evmbridge.RunForever(ctx, cfg, logger)
+		return
+	}
+	go func() {
+		for {
+			logger.Error("THE BRIDGE ISN'T RUNNING: fix this and restart the oracle", "err", err)
+			select {
+			case <-ctx.Done():
+				return
+			case <-time.After(10 * time.Minute):
+			}
+		}
+	}()
 }
 
 // bridgeCommand handles `steem-oracle-go bridge ...`.

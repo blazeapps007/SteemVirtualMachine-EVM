@@ -1,10 +1,12 @@
 package evmbridge
 
 import (
+	"cmp"
 	"context"
 	"encoding/json"
 	"errors"
 	"math/big"
+	"slices"
 
 	"github.com/ethereum/go-ethereum/common"
 	"github.com/ethereum/go-ethereum/ethclient"
@@ -37,6 +39,8 @@ type remoteState struct {
 	Returns    []Return
 	Deliveries []Delivery
 	Actions    []carriedAction
+
+	Recent []Delivery // only used to compare two readings
 }
 
 // nextSet is a validator set BNB accepted that waits to take effect.
@@ -105,7 +109,10 @@ type minterUpgrade struct {
 // was written in a block that can't be undone.
 func readRemote(ctx context.Context, c *ethclient.Client, minter common.Address, cur cursors, actions []uint64) (*remoteState, error) {
 	var s remoteState
-	var err error
+	err := fresh(ctx, c)
+	if err != nil {
+		return nil, err
+	}
 	if s.Finalized, err = finalized(ctx, c); err != nil {
 		return nil, err
 	}
@@ -125,7 +132,7 @@ func readRemote(ctx context.Context, c *ethclient.Client, minter common.Address,
 	s.Assets = v.Assets
 	s.Returns, s.Deliveries = v.Returned, v.Deliveries
 	for _, x := range v.Actions {
-		if x.Messenger != (common.Address{}) {
+		if x.Messenger != (common.Address{}) && x.Nonce.IsUint64() && slices.Contains(actions, x.Nonce.Uint64()) {
 			s.Actions = append(s.Actions, carriedAction{x.Nonce.Uint64(), x.Messenger, x.BlockNumber, x.ActionHash})
 		}
 	}
@@ -145,23 +152,54 @@ type agreed struct {
 	States []*remoteState
 }
 
-// snapshot reads two providers and keeps what both say. If they contradict each
-// other on a finalized record it asks a third, and takes the majority.
+// snapshot reads two providers and keeps what both say. If they differ in anything,
+// it asks the others too and keeps what two of them say: one that's behind or lies must
+// not be able to hide what the rest shows.
 func (r *Remote) snapshot(ctx context.Context, minter common.Address, cur cursors, actions []uint64) (*agreed, []string, error) {
-	for _, n := range []int{2, 3} {
-		states, names, err := onN(ctx, r, n, func(ctx context.Context, c *ethclient.Client) (*remoteState, error) {
-			return readRemote(ctx, c, minter, cur, actions)
-		})
-		if err != nil {
-			return nil, names, err
-		}
-		if a, ok := combine(states); ok {
-			return a, names, nil
-		} else if n == 3 {
-			return nil, names, errDisagree
-		}
+	states, names, err := ask(ctx, r, 2, 2, settled, func(ctx context.Context, c *ethclient.Client) (*remoteState, error) {
+		return readRemote(ctx, c, minter, cur, actions)
+	})
+	if err != nil {
+		return nil, names, err
 	}
-	return nil, nil, errDisagree
+	if a, ok := combine(states); ok {
+		return a, names, nil
+	}
+	return nil, names, errDisagree
+}
+
+// settled reports whether two readings are enough: they say the same. With three it's
+// enough that two of them agree on the contract's state and on every record.
+func settled(states []*remoteState) bool {
+	if len(states) == 2 {
+		_, found, _ := pick([]remoteState{states[0].comparable(), states[1].comparable()})
+		return found
+	}
+	a, ok := combine(states)
+	return ok && a.view() != nil
+}
+
+// comparable is the state without the height, which differs all the time, but with
+// what counts as final at that height.
+func (s *remoteState) comparable() remoteState {
+	x := *s
+	x.Finalized = 0
+	x.Returns, x.Deliveries = s.finalReturns(), s.finalDeliveries()
+	x.Actions = slices.DeleteFunc(slices.Clone(s.Actions), func(a carriedAction) bool { return a.Block > s.Finalized })
+	slices.SortFunc(x.Actions, func(a, b carriedAction) int { return cmp.Compare(a.Nonce, b.Nonce) })
+	x.Recent = s.Deliveries
+	if s.SetBlock > s.Finalized {
+		x.SetBlock = 0
+	}
+	return x
+}
+
+func (s *remoteState) finalReturns() []Return {
+	return until(s.Returns, func(r Return) bool { return r.BlockNumber <= s.Finalized })
+}
+
+func (s *remoteState) finalDeliveries() []Delivery {
+	return until(s.Deliveries, func(d Delivery) bool { return d.BlockNumber <= s.Finalized })
 }
 
 func combine(states []*remoteState) (*agreed, bool) {
@@ -171,14 +209,16 @@ func combine(states []*remoteState) (*agreed, bool) {
 	var sets []*remoteState
 	acts := map[uint64][]carriedAction{}
 	for _, s := range states {
-		rets = append(rets, until(s.Returns, func(r Return) bool { return r.BlockNumber <= s.Finalized }))
-		dels = append(dels, until(s.Deliveries, func(d Delivery) bool { return d.BlockNumber <= s.Finalized }))
+		rets = append(rets, s.finalReturns())
+		dels = append(dels, s.finalDeliveries())
 		recent = append(recent, s.Deliveries)
 		if s.SetBlock <= s.Finalized {
 			sets = append(sets, s)
 		}
+		said := map[uint64]bool{} // one opinion per provider, however often it repeats itself
 		for _, x := range s.Actions {
-			if x.Block <= s.Finalized {
+			if x.Block <= s.Finalized && !said[x.Nonce] {
+				said[x.Nonce] = true
 				acts[x.Nonce] = append(acts[x.Nonce], x)
 			}
 		}

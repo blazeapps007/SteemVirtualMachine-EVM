@@ -592,8 +592,11 @@ language must do exactly the same way:
 - **Tokens:** read the list from `SvmBridgeTokens.listed()` on the operator's own node. Hold back the confirmation of a transfer whose
   token isn't on it yet. Before confirming `ADD_TOKEN`, check that two providers show the token at `wrappedAt(asset)` (home SteemVM) or at
   its own address (home BNB). Amounts have the token's own decimals.
-- **BNB records:** two different providers, finalized blocks, two requests each (finalized height first, then `snapshot`).
-  On a contradiction ask a third and take the majority.
+- **BNB records:** two different providers, finalized blocks, three requests each (newest block, at most 3 minutes old; finalized height; then `snapshot`).
+  If one fails, is stuck, or they contradict each other, ask further ones until two agree. One provider counts once, however often it repeats something.
+- **Providers:** compare names in lower case with only `a`-`z` and `0`-`9`; refuse names with anything but those and ` .-_`. Two names on the same https host are one provider.
+  Check `eth_chainId`, don't follow redirects, and limit each answer to 5 MB after unpacking. Ask them in an order nobody else can work out (Go derives it from the bridge key).
+- **Text from a contract or a provider** (names, symbols, addresses, errors) is shown with everything but printable ASCII escaped. Never log a provider's full address: it may hold an API key.
 - **Turns:** sort addresses by `keccak256(utf8(item) ‖ address)`. The turn number is `floor((now − start) / length) mod count`, and
   only that messenger may send. `length` is 20 s (60 s on Sepolia). A pause has no turns: every messenger sends it at once. `address` is the messenger's operator address. In item names the
   contract address is the EIP-55 string:
@@ -612,6 +615,10 @@ language must do exactly the same way:
   STEEM per BNB is Chainlink's BNB/USD on BNB Chain (`0x0567F2323251f0Aab15c8dFb1967E4e8A7D42aeE`; testnet `0x2514895c72f50D8bd4B4F9b1110F0D6bD2c97526`;
   the lower answer of two providers, at most 3 hours old) over `STEEM/USD_External` from the price precompile `0x…0902` (at most 24 hours old). If either is missing,
   take both prices from `ORACLE_PRICE_SOURCE`. Without a price, report nothing.
-- **Alarm:** stop signing at once, remember it across restarts, and vote to pause (SPEC §9).
+- **Alarm:** stop signing at once, remember it across restarts, and vote to pause (SPEC §9). Remember what an operator has cleared, and raise it again only for something new. While the bridge is
+  paused, go on registering the validator's own new bridge key and signing validator sets.
+- **Payouts** run beside the loop that reads BNB, never in it. After three failures try once a day. Skip SteemVM's module accounts: the chain refuses them only when the block is made, so there's no receipt.
+- **A new bridge key** counts from the next validator set on. Until then the previous key signs that set.
+- **A validator set made while a key was being replaced** may list the validator's other key: accept it if `SvmBridgeSets.operatorOfKey` names the same operator.
 - **After a set change** repeat every report that isn't final yet: the hub then recounts it against the new set.
 - State is in `evm_bridge_state.json` and the generated key in `evm_bridge_key` (both in `ORACLE_STATE_DIR`).

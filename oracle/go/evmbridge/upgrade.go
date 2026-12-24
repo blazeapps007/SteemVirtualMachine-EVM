@@ -111,16 +111,9 @@ func codeOf(ctx context.Context, cfg Config, h *Hub, p part, code common.Address
 	if err != nil {
 		return codeFacts{}, err
 	}
-	got, _, err := onTwo(ctx, remote, func(ctx context.Context, c *ethclient.Client) (codeFacts, error) {
+	return agreeing(ctx, remote, func(ctx context.Context, c *ethclient.Client) (codeFacts, error) {
 		return readCode(ctx, c, p.addr, code)
 	})
-	if err != nil {
-		return codeFacts{}, err
-	}
-	if got[0] != got[1] {
-		return codeFacts{}, errDisagree
-	}
-	return got[0], nil
 }
 
 // checkCode refuses to vote for code that isn't the published one. The code in use
@@ -225,5 +218,5 @@ func feedName(v common.Hash) string {
 	if v == (common.Hash{}) {
 		return "none"
 	}
-	return string(bytes.TrimRight(v[:], "\x00"))
+	return plain(string(bytes.TrimRight(v[:], "\x00")))
 }

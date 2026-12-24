@@ -35,6 +35,7 @@ type messengerView struct {
 	tokens      map[uint32]TokenRow
 	withdrawals map[uint64]Withdrawal
 	actions     map[uint64]Action
+	coin        float64 // STEEM per gas coin of the other chain; 0 = not known
 
 	bnbOf common.Address // the BNB contract bnb is about
 	bnb   *bnbView       // nil until two providers agreed
@@ -84,6 +85,7 @@ type messengerLoop struct {
 	ctx context.Context
 
 	v          *View
+	coin       float64
 	messengers map[common.Address]MessengerInfo
 	remoteSet  common.Hash
 	set        SetData
@@ -100,7 +102,15 @@ type messengerLoop struct {
 	queue    map[string]queueEntry
 	setSince time.Time // when a set update was first needed
 
-	last map[common.Address]lastTx // per sending key
+	last  map[common.Address]lastTx // per sending key
+	debts []debt                    // transactions nobody saw being mined yet
+}
+
+// debt is a transaction that may still be mined and then has to go into the budget.
+type debt struct {
+	hashes []common.Hash // with different gas prices; only one can be mined
+	purse  purse
+	at     time.Time
 }
 
 // lastTx is the newest transaction of a key, in case it has to be replaced.
@@ -124,7 +134,7 @@ func (r *Runner) runMessenger(ctx context.Context) {
 		last: map[common.Address]lastTx{},
 	}
 	for sleep(ctx, messengerInterval) {
-		if err := l.pass(); err != nil && ctx.Err() == nil {
+		if err := guarded(l.pass); err != nil && ctx.Err() == nil {
 			r.logEvery("messenger", 30*time.Second, "bridge messenger pass failed", err)
 		}
 	}
@@ -137,6 +147,8 @@ func (l *messengerLoop) pass() error {
 	if l.v = s.view; l.v == nil || !l.v.started() || l.v.Retired || len(l.remote.Names()) == 0 {
 		return nil
 	}
+	l.coin = s.coin
+	l.settleDebts()
 	alarmed := l.store.alarm() != ""
 	var err error
 	if l.messengers, err = l.hub.Messengers(l.ctx); err != nil {
@@ -144,7 +156,10 @@ func (l *messengerLoop) pass() error {
 	}
 	var errs []error
 	if l.v.member(l.hub.Self) && !alarmed {
-		errs = append(errs, l.membership(s.actions), l.dropUnbonded(), l.startSetUpdate(s), l.applyVotes(s))
+		errs = append(errs, l.membership(s.actions), l.dropUnbonded(), l.applyVotes(s))
+	}
+	if !alarmed || l.v.Paused { // that's how stolen keys get replaced
+		errs = append(errs, l.startSetUpdate(s))
 	}
 	return errors.Join(append(errs, l.carry(l.messengers[l.operator], s, alarmed))...)
 }
@@ -288,7 +303,8 @@ func (l *messengerLoop) dropUnbonded() error {
 // startSetUpdate asks the hub to compute new weights once stake has moved, while
 // paused too: that's how stolen bridge keys get replaced.
 func (l *messengerLoop) startSetUpdate(s messengerView) error {
-	if !l.due("start set") {
+	h := l.voter(l.v)
+	if h == nil || !l.due("start set") {
 		return nil
 	}
 	if b := s.bnb; b != nil && s.bnbOf == l.v.Minter && (b.Next.ReadyAt != 0 || b.SetHash != l.v.ActiveHash) {
@@ -321,14 +337,19 @@ func (l *messengerLoop) startSetUpdate(s messengerView) error {
 	if l.setSince.After(from) {
 		from = l.setSince
 	}
-	if !l.myTurn(fmt.Sprintf("start set %d", l.v.Active.Nonce+1), from) {
+	if who, left := turn(rank(l.v.Active.Signers, fmt.Sprintf("start set %d", l.v.Active.Nonce+1)), from, time.Now(), l.cfg.Turn); who != h.Self || left <= l.cfg.Turn/3 {
 		return nil
 	}
-	err = l.hubTx("start set", "startSetUpdate", "bridge: stake changed, started a validator-set update")
-	if isRevert(err, "TooEarly", "NoChange") {
-		return nil // somebody else just did it
+	if err := h.Send(l.ctx, &hubABI, h.Addr, "startSetUpdate"); err != nil {
+		l.postpone("start set", 30*time.Second)
+		if isRevert(err, "TooEarly", "NoChange") {
+			return nil // somebody else just did it
+		}
+		return err
 	}
-	return err
+	delete(l.wait, "start set")
+	l.log.Info("bridge: stake changed, started a validator-set update")
+	return nil
 }
 
 // applyVotes puts passed votes into effect on SteemVM.
@@ -342,6 +363,9 @@ func (l *messengerLoop) applyVotes(s messengerView) error {
 			continue // nothing to apply here
 		}
 		if a.PassedAt == 0 || a.Applied || !l.due(key) || !l.myTurn(key, unix(a.PassedAt)) {
+			continue
+		}
+		if endedByPause(a, l.v.PausedAt) {
 			continue
 		}
 		if a.Kind == KindSetCap || a.Kind == KindSetDailyLimit {
@@ -398,11 +422,24 @@ type job struct {
 	waits  bool  // an unpause: BNB refuses less than 90% until its wait is over
 	needed func(ctx context.Context, c *ethclient.Client) (bool, common.Address, error)
 	pack   func() ([]byte, error)
+	fee    *big.Int // a transfer: the STEEM its sender pays for the gas
+}
+
+// purseFor is what a job's gas is paid from.
+func (j job) purseFor() purse {
+	switch {
+	case j.urgent:
+		return noLimit
+	case j.fee != nil:
+		return forTransfers
+	}
+	return forOthers
 }
 
 var (
 	errNoSigs = errors.New("not enough signatures for BNB's current set yet")
 	errBudget = errors.New("today's gas budget is used up (ORACLE_MESSENGER_MAX_BNB_PER_DAY)")
+	errTurn   = errors.New("it's another messenger's turn by now")
 )
 
 func (l *messengerLoop) carry(me MessengerInfo, s messengerView, alarmed bool) error {
@@ -428,9 +465,13 @@ func (l *messengerLoop) carry(me MessengerInfo, s messengerView, alarmed bool) e
 				l.postpone(j.key, 5*time.Second)
 				continue
 			}
-			if errors.Is(err, errBudget) {
-				l.logEvery("budget", time.Hour, "bridge messenger stopped for today", err)
-				return nil
+			if errors.Is(err, errTurn) {
+				continue
+			}
+			if errors.Is(err, errBudget) { // only this one: the next may cost its own fee, or another budget
+				l.wait[j.key] = backoff{until: time.Now().Add(l.cfg.Turn)}
+				l.logEvery("budget", time.Hour, "bridge messenger: leaving something to the others", fmt.Errorf("%s: %w", j.what, err))
+				continue
 			}
 			if j.urgent {
 				l.wait[j.key] = backoff{until: time.Now().Add(3 * time.Second)}
@@ -484,12 +525,19 @@ func (l *messengerLoop) jobs(me MessengerInfo, s messengerView, alarmed bool) ([
 		}
 		others = append(others, l.actionJob(n, a, own))
 	}
-	if !listed || alarmed {
+	if !listed || (alarmed && !l.v.Paused) {
 		return append(pauses, others...), nil
+	}
+	if alarmed { // nothing but the set that replaces stolen keys
+		j, err := l.nextSetJob(s)
+		if j != nil {
+			pauses = append(pauses, *j)
+		}
+		return append(pauses, others...), err
 	}
 	for _, n := range sortedKeys(s.actions) {
 		a := s.actions[n]
-		if a.PassedAt == 0 || (a.Kind != KindSetCap && a.Kind != KindSetDailyLimit) {
+		if a.PassedAt == 0 || (a.Kind != KindSetCap && a.Kind != KindSetDailyLimit) || a.CreatedAt <= l.v.PausedAt {
 			continue
 		}
 		ready, err := l.readyAt(a.nonce(n))
@@ -501,7 +549,7 @@ func (l *messengerLoop) jobs(me MessengerInfo, s messengerView, alarmed bool) ([
 		}
 	}
 	if s.bnb != nil && s.bnbOf == l.v.Minter {
-		j, err := l.applyUpgradeJob(s.bnb)
+		j, err := l.applyUpgradeJob(s)
 		if err != nil {
 			return nil, err
 		}
@@ -509,22 +557,12 @@ func (l *messengerLoop) jobs(me MessengerInfo, s messengerView, alarmed bool) ([
 			others = append(others, *j)
 		}
 	}
-	if s.bnb != nil && s.bnbOf == l.v.Minter && s.bnb.Next.ReadyAt != 0 {
-		j, err := l.applySetJob(s.bnb.Next)
-		if err != nil {
-			return nil, err
-		}
-		if j != nil {
-			sets = append(sets, *j)
-		}
-	} else if l.v.Pending.Nonce == l.v.Active.Nonce+1 {
-		j, err := l.setJob()
-		if err != nil {
-			return nil, err
-		}
-		if j != nil {
-			sets = append(sets, *j)
-		}
+	j, err := l.nextSetJob(s)
+	if err != nil {
+		return nil, err
+	}
+	if j != nil {
+		sets = append(sets, *j)
 	}
 	if !l.v.Paused {
 		for _, id := range sortedKeys(s.withdrawals) {
@@ -539,6 +577,17 @@ func (l *messengerLoop) jobs(me MessengerInfo, s messengerView, alarmed bool) ([
 		}
 	}
 	return append(append(append(pauses, sets...), others...), transfers...), nil
+}
+
+// nextSetJob brings the next validator set to BNB, or into effect there.
+func (l *messengerLoop) nextSetJob(s messengerView) (*job, error) {
+	if s.bnb != nil && s.bnbOf == l.v.Minter && s.bnb.Next.ReadyAt != 0 {
+		return l.applySetJob(s.bnb.Next)
+	}
+	if l.v.Pending.Nonce == l.v.Active.Nonce+1 {
+		return l.setJob()
+	}
+	return nil, nil //nolint:nilnil // nothing to do
 }
 
 // signed collects the signatures for a message, in the form BNB wants.
@@ -558,7 +607,7 @@ func (l *messengerLoop) signed(structHash common.Hash, need int) ([]Sig, error) 
 func (l *messengerLoop) deliverJob(id uint64, w Withdrawal) (*job, error) {
 	h := HashDeliver(bigU(id), w.Asset, w.To, w.Amount)
 	key := fmt.Sprintf("deliver %s %d", l.v.Minter, id)
-	since := time.Time{}
+	var since time.Time
 	if it := l.items[key]; it != nil {
 		since = it.start
 	} else {
@@ -569,7 +618,7 @@ func (l *messengerLoop) deliverJob(id uint64, w Withdrawal) (*job, error) {
 		since = unix(at)
 	}
 	return &job{
-		key: key, since: since,
+		key: key, since: since, fee: w.Fee,
 		what: fmt.Sprintf("transfer %d (%s)", id, l.hub.Amount(l.ctx, w.Asset, w.Amount)),
 		needed: func(ctx context.Context, c *ethclient.Client) (bool, common.Address, error) {
 			d, err := read1[bool](ctx, c, &minterABI, l.v.Minter, nil, "delivered", bigU(id))
@@ -670,11 +719,13 @@ func (l *messengerLoop) applySetJob(next nextSet) (*job, error) {
 }
 
 // applyUpgradeJob puts the new code that waits on BNB into effect once its time has
-// come. Code SteemVM's validators didn't vote for is left alone.
-func (l *messengerLoop) applyUpgradeJob(b *bnbView) (*job, error) {
+// come. Code SteemVM's validators didn't vote for is left alone, and so is code they
+// have ended with a pause or a newer vote that isn't on BNB yet.
+func (l *messengerLoop) applyUpgradeJob(s messengerView) (*job, error) {
+	b := s.bnb
 	u := b.Upgrade
 	ready := unix(u.ReadyAt).Add(5 * time.Second)
-	if u.ReadyAt == 0 || time.Now().Before(ready) {
+	if u.ReadyAt == 0 || time.Now().Before(ready) || l.upgradeEnded(u, l.v, s.actions) {
 		return nil, nil
 	}
 	strange, err := strangeUpgrade(b, func(n uint64) (Action, error) { return l.hub.Action(l.ctx, n) })
@@ -893,6 +944,7 @@ func (l *messengerLoop) tryJob(me MessengerInfo, j job) error {
 		return nil
 	}
 	left := l.cfg.Turn
+	mine := func() bool { return true } // looks again: the providers may have been slow
 	if it.seen != (common.Address{}) {
 		// Already on BNB: only watch that its block isn't dropped, until SteemVM knows.
 	} else if j.urgent {
@@ -900,9 +952,12 @@ func (l *messengerLoop) tryJob(me MessengerInfo, j job) error {
 			return nil
 		}
 	} else if !j.self {
-		var who common.Address
-		who, left = turn(rankFirst(l.eligible(), j.key, it.first), it.start, time.Now(), l.cfg.Turn)
-		if who != l.operator || left < l.cfg.Turn/3 {
+		mine = func() bool {
+			var who common.Address
+			who, left = turn(rankFirst(l.eligible(), j.key, it.first), it.start, time.Now(), l.cfg.Turn)
+			return who == l.operator && left >= l.cfg.Turn/3
+		}
+		if !mine() {
 			return nil // somebody else's turn, or too late to finish in mine
 		}
 	} else if time.Now().Before(it.start) {
@@ -961,7 +1016,10 @@ func (l *messengerLoop) tryJob(me MessengerInfo, j job) error {
 	if err != nil {
 		return err
 	}
-	mined, err := l.sendJob(me, j, data, left-l.cfg.Turn/6)
+	if !mine() {
+		return errTurn
+	}
+	mined, err := l.sendJob(me, j, data, left-l.cfg.Turn/6, mine)
 	if mined {
 		it.seen = l.operator
 		delete(l.wait, j.key)
@@ -1025,26 +1083,33 @@ func (l *messengerLoop) refreshBalances() error {
 
 // refreshSet loads the validator set BNB holds right now.
 func (l *messengerLoop) refreshSet(urgent bool) error {
-	got, err := onTwoOrOne(l.ctx, l.remote, urgent, func(ctx context.Context, c *ethclient.Client) (common.Hash, error) {
+	got, err := threeAtBest(l.ctx, l.remote, urgent, func(ctx context.Context, c *ethclient.Client) (common.Hash, error) {
 		h, err := read1[[32]byte](ctx, c, &minterABI, l.v.Minter, nil, "setHash")
 		return h, err
 	})
 	if err != nil {
 		return err
 	}
+	// What two of them say, or the newest set if all differ: one may be behind.
+	h, found, _ := pick(got)
+	if found && h == l.remoteSet {
+		return nil
+	}
+	if found {
+		got = []common.Hash{h}
+	}
+	var best SetData
 	for _, h := range got {
-		if h == l.remoteSet {
-			continue
-		}
 		set, err := l.hub.Set(l.ctx, h)
 		if err != nil {
 			return err
 		}
-		if set.Nonce > l.set.Nonce { // the newer one, if a provider is behind
-			l.set, l.remoteSet = set, h
+		if set.Nonce > best.Nonce {
+			best, l.remoteSet = set, h
 		}
 	}
-	if l.set.Nonce == 0 {
+	if l.set = best; best.Nonce == 0 {
+		l.remoteSet = common.Hash{}
 		return errors.New("BNB holds a validator set SteemVM doesn't know")
 	}
 	return nil
@@ -1053,8 +1118,8 @@ func (l *messengerLoop) refreshSet(urgent bool) error {
 // sendJob sends with the operator key, which is the messenger. A pause goes out with
 // the bridge key instead if this validator is no messenger, or none BNB knows any
 // more: whoever steals 75% of the keys could empty BNB's messenger list first.
-func (l *messengerLoop) sendJob(me MessengerInfo, j job, data []byte, wait time.Duration) (bool, error) {
-	x := remoteTx{key: l.cfg.OperatorKey, to: l.v.Minter, data: data, free: j.urgent}
+func (l *messengerLoop) sendJob(me MessengerInfo, j job, data []byte, wait time.Duration, mine func() bool) (bool, error) {
+	x := remoteTx{key: l.cfg.OperatorKey, to: l.v.Minter, data: data, purse: j.purseFor(), fee: j.fee, mine: mine}
 	if !j.urgent || me.Status == messengerListed {
 		mined, err := l.sendRemote(x, wait)
 		if !j.urgent || !isRevert(err, "OnlyMessenger") {
@@ -1074,26 +1139,31 @@ func (l *messengerLoop) sendJob(me MessengerInfo, j job, data []byte, wait time.
 // fuel gives the bridge key enough of BNB's gas coin for one transaction, from the
 // operator address. Normally the bridge key only sends on SteemVM.
 func (l *messengerLoop) fuel(x remoteTx, wait time.Duration) error {
-	have, err := onTwoOrOne(l.ctx, l.remote, true, func(ctx context.Context, c *ethclient.Client) (*big.Int, error) {
-		return c.BalanceAt(ctx, l.hub.Self, nil)
+	type info struct{ have, price *big.Int }
+	got, err := threeAtBest(l.ctx, l.remote, true, func(ctx context.Context, c *ethclient.Client) (i info, err error) {
+		if i.have, err = c.BalanceAt(ctx, l.hub.Self, nil); err != nil {
+			return i, err
+		}
+		if i.price, err = c.SuggestGasPrice(ctx); err != nil {
+			return i, err
+		}
+		// Don't move coins for something BNB would refuse.
+		_, err = c.CallContract(ctx, ethereum.CallMsg{From: l.hub.Self, To: &x.to, Data: x.data}, nil)
+		if err != nil {
+			err = fmt.Errorf("simulation: %w", explain(err))
+		}
+		return i, err
 	})
 	if err != nil {
 		return err
 	}
-	got, _, err := onN(l.ctx, l.remote, 1, func(ctx context.Context, c *ethclient.Client) (*big.Int, error) { return c.SuggestGasPrice(ctx) })
-	if err != nil {
-		return err
-	}
-	need := new(big.Int).Mul(got[0], big.NewInt(2*pauseGas))
-	if have[0].Cmp(need) >= 0 && have[len(have)-1].Cmp(need) >= 0 {
+	price := median(got, func(i info) *big.Int { return i.price })
+	need := new(big.Int).Mul(price, big.NewInt(2*pauseGas))
+	if median(got, func(i info) *big.Int { return i.have }).Cmp(need) >= 0 {
 		return nil
 	}
-	// Don't move coins for something BNB would refuse.
-	if _, err := l.remote.CallContract(l.ctx, ethereum.CallMsg{From: l.hub.Self, To: &x.to, Data: x.data}, nil); err != nil {
-		return fmt.Errorf("simulation: %w", err)
-	}
 	l.log.Info("bridge: moving gas money to the bridge key to carry a pause", "amount", Units(need))
-	if _, err := l.sendRemote(remoteTx{key: l.cfg.OperatorKey, to: l.hub.Self, value: need, free: true}, wait); err != nil {
+	if _, err := l.sendRemote(remoteTx{key: l.cfg.OperatorKey, to: l.hub.Self, value: need, purse: noLimit}, wait); err != nil {
 		return fmt.Errorf("the bridge key %s needs %s for gas to carry a pause, and the operator address couldn't send it: %w", l.hub.Self, Units(need), err)
 	}
 	return nil
@@ -1108,7 +1178,61 @@ type remoteTx struct {
 	to    common.Address
 	value *big.Int
 	data  []byte
-	free  bool // not limited by the daily budget
+	purse purse
+	fee   *big.Int    // a transfer's messenger fee
+	mine  func() bool // still this messenger's turn; may be nil
+}
+
+// threeAtBest asks three providers, or as many as answer: two at least, or one for
+// something urgent. The middle of three can't be moved far by one that lies.
+func threeAtBest[T any](ctx context.Context, r *Remote, urgent bool, f func(context.Context, *ethclient.Client) (T, error)) ([]T, error) {
+	least := 2
+	if urgent {
+		least = 1
+	}
+	got, _, err := ask(ctx, r, 3, least, nil, f)
+	return got, err
+}
+
+// median is the middle of what they said, the higher of two.
+func median[T any](got []T, of func(T) *big.Int) *big.Int {
+	var v []*big.Int
+	for _, x := range got {
+		v = append(v, of(x))
+	}
+	slices.SortFunc(v, (*big.Int).Cmp)
+	return v[len(v)/2]
+}
+
+// covered reports whether a transfer's own fee pays for its gas. That doesn't count
+// against the day's budget, or cheap transfers could use it up.
+func (l *messengerLoop) covered(x remoteTx, cost *big.Int) bool {
+	if x.fee == nil || !(l.coin > 0) {
+		return false
+	}
+	steem, _ := new(big.Float).Mul(new(big.Float).SetInt(cost), big.NewFloat(l.coin)).Int(nil)
+	return x.fee.Cmp(steem) >= 0
+}
+
+// settleDebts puts transactions into the budget that were mined after their wait.
+func (l *messengerLoop) settleDebts() {
+	if len(l.debts) == 0 || !l.due("debts") {
+		return
+	}
+	l.wait["debts"] = backoff{until: time.Now().Add(15 * time.Second)}
+	l.debts = slices.DeleteFunc(l.debts, func(d debt) bool {
+		for _, h := range d.hashes {
+			r := l.receipt(h)
+			if r == nil || r.EffectiveGasPrice == nil {
+				continue
+			}
+			if err := l.store.spend(d.purse, new(big.Int).Mul(r.EffectiveGasPrice, bigU(r.GasUsed))); err != nil {
+				l.logEvery("debts", time.Minute, "bridge messenger", err)
+			}
+			return true
+		}
+		return time.Since(d.at) > 10*time.Minute
+	})
 }
 
 // sendRemote simulates and sends one transaction, raises its gas price if it isn't
@@ -1117,17 +1241,15 @@ type remoteTx struct {
 func (l *messengerLoop) sendRemote(x remoteTx, wait time.Duration) (bool, error) {
 	to, from := x.to, crypto.PubkeyToAddress(x.key.PublicKey)
 	call := ethereum.CallMsg{From: from, To: &to, Data: x.data, Value: x.value}
-	if _, err := l.remote.CallContract(l.ctx, call, nil); err != nil {
-		return false, fmt.Errorf("simulation: %w", err)
-	}
+	urgent := x.purse == noLimit
 	type info struct {
 		nonce, gas uint64
 		price      *big.Int
 	}
 	// The price the messenger fee is worked out from, so that the fee covers it. A
-	// pause doesn't wait for it, and pays the higher price of the two providers.
+	// pause doesn't wait for it, and pays the middle price of its providers.
 	usual := make(chan *big.Int, 1)
-	if x.free {
+	if urgent {
 		usual <- nil
 	} else {
 		go func() {
@@ -1135,7 +1257,8 @@ func (l *messengerLoop) sendRemote(x remoteTx, wait time.Duration) (bool, error)
 			usual <- p
 		}()
 	}
-	got, err := onTwoOrOne(l.ctx, l.remote, x.free, func(ctx context.Context, c *ethclient.Client) (info, error) {
+	// The gas estimate is the simulation, too. It takes two providers to refuse one.
+	got, err := threeAtBest(l.ctx, l.remote, urgent, func(ctx context.Context, c *ethclient.Client) (info, error) {
 		var i info
 		var err error
 		if i.nonce, err = c.NonceAt(ctx, from, nil); err != nil {
@@ -1146,20 +1269,24 @@ func (l *messengerLoop) sendRemote(x remoteTx, wait time.Duration) (bool, error)
 		}
 		i.gas, err = c.EstimateGas(ctx, call)
 		if err != nil {
-			return i, explain(err)
+			return i, fmt.Errorf("simulation: %w", explain(err))
+		}
+		if i.gas > maxTxGas {
+			return i, fmt.Errorf("a gas estimate of %d makes no sense", i.gas)
 		}
 		return i, nil
 	})
 	if err != nil {
 		return false, err
 	}
-	a, b := got[0], got[len(got)-1]
-	nonce, gas, price := max(a.nonce, b.nonce), max(a.gas, b.gas), a.price
-	if b.price.Cmp(price) > 0 {
-		price = b.price
-	}
+	nonce := median(got, func(i info) *big.Int { return bigU(i.nonce) }).Uint64()
+	gas := median(got, func(i info) *big.Int { return bigU(i.gas) }).Uint64()
+	price := median(got, func(i info) *big.Int { return i.price })
 	if p := <-usual; p != nil {
 		price = p
+	}
+	if x.mine != nil && !x.mine() {
+		return false, errTurn
 	}
 	gas += gas / 4
 	price = percent(price, sendPrice)
@@ -1171,7 +1298,8 @@ func (l *messengerLoop) sendRemote(x remoteTx, wait time.Duration) (bool, error)
 	start := time.Now()
 	var hashes []common.Hash
 	send := func() error {
-		if !x.free && !l.store.allowed(new(big.Int).Mul(price, bigU(gas)), l.cfg.MessengerMaxCost) {
+		cost := new(big.Int).Mul(price, bigU(gas))
+		if !l.covered(x, cost) && !l.store.allowed(x.purse, cost, l.cfg.MessengerMaxCost) {
 			return errBudget
 		}
 		tx, err := types.SignNewTx(x.key, types.LatestSignerForChainID(bigU(l.hub.RemoteChainID)),
@@ -1206,8 +1334,9 @@ func (l *messengerLoop) sendRemote(x remoteTx, wait time.Duration) (bool, error)
 			if r.EffectiveGasPrice != nil {
 				cost.Mul(r.EffectiveGasPrice, bigU(r.GasUsed))
 			}
-			if !x.free {
-				if err := l.store.spend(cost); err != nil {
+			// A transaction that failed is never paid back.
+			if r.Status != types.ReceiptStatusSuccessful || !l.covered(x, cost) {
+				if err := l.store.spend(x.purse, cost); err != nil {
 					return true, err
 				}
 			}
@@ -1226,6 +1355,9 @@ func (l *messengerLoop) sendRemote(x remoteTx, wait time.Duration) (bool, error)
 			}
 		}
 	}
+	if !urgent {
+		l.debts = append(l.debts, debt{hashes, x.purse, time.Now()})
+	}
 	return false, fmt.Errorf("%s: %w", hashes[0], errNotMined)
 }
 
@@ -1237,7 +1369,11 @@ func (l *messengerLoop) receipt(h common.Hash) *types.Receipt {
 			break
 		}
 		ctx, cancel := context.WithTimeout(l.ctx, remoteTimeout)
-		r, err := l.remote.client(p).TransactionReceipt(ctx, h)
+		var r *types.Receipt
+		c, err := l.remote.ready(ctx, p)
+		if err == nil {
+			r, err = c.TransactionReceipt(ctx, h)
+		}
 		cancel()
 		if err == nil {
 			return r

@@ -6,6 +6,7 @@ import (
 	"fmt"
 	"math"
 	"math/big"
+	"slices"
 	"time"
 
 	"github.com/ethereum/go-ethereum/common"
@@ -64,7 +65,7 @@ func (l *feeLoop) chainPrice() (float64, error) {
 	if !ok {
 		return 0, fmt.Errorf("no BNB/USD feed is known on chain %d", l.remote.chainID)
 	}
-	got, _, err := onTwo(l.ctx, l.remote, func(ctx context.Context, c *ethclient.Client) (float64, error) {
+	got, _, err := ask(l.ctx, l.remote, 3, 2, nil, func(ctx context.Context, c *ethclient.Client) (float64, error) {
 		return feedPrice(ctx, c, feed)
 	})
 	if err != nil {
@@ -78,8 +79,21 @@ func (l *feeLoop) chainPrice() (float64, error) {
 	if err != nil {
 		return 0, fmt.Errorf("%s: %w", steemPair, err)
 	}
-	// The lower answer, as with the gas price.
-	return min(got[0], got[1]) / steem, nil
+	coin, err := middle(got)
+	if err != nil {
+		return 0, fmt.Errorf("BNB/USD: %w", err)
+	}
+	return coin / steem, nil
+}
+
+// middle is the middle of three prices. Two have to be close: one of them alone could
+// make deliveries free or too dear for everybody.
+func middle(got []float64) (float64, error) {
+	got = slices.Sorted(slices.Values(got))
+	if len(got) == 2 && got[1] > 1.05*got[0] {
+		return 0, fmt.Errorf("two RPC providers say %g and %g, and no third one answers", got[0], got[1])
+	}
+	return got[(len(got)-1)/2], nil
 }
 
 func feedPrice(ctx context.Context, c caller, feed common.Address) (float64, error) {

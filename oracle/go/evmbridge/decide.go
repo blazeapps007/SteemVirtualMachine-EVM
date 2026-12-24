@@ -77,6 +77,16 @@ func interesting(a Action) bool {
 	return a.PassedAt != 0
 }
 
+// endedByPause reports whether a pause ends a vote proposed before it: whoever stole
+// 75% of the keys may have passed it.
+func endedByPause(a Action, pausedAt uint64) bool {
+	switch a.Kind {
+	case KindAddRPC, KindSetBridgeFee, KindMessengerBalance, KindUpgradeLocal, KindUpgradeRemote:
+		return a.CreatedAt <= pausedAt
+	}
+	return false
+}
+
 // bnbView is what two providers both said about the BNB contract's state.
 type bnbView struct {
 	SetHash   common.Hash
@@ -158,12 +168,34 @@ func pauseWanted(v *View, b *bnbView, strangeQueued bool, actions map[uint64]Act
 	return true
 }
 
-// suspicions counts how often in a row each problem was seen.
-type suspicions map[string]int
+// pauseVote picks the pause vote this validator should sign: the newest open one that is
+// still on its way. signed reports that it has signed one that's still collecting.
+func pauseVote(v *View, actions map[uint64]Action, now time.Time, done func(uint64) bool) (n uint64, a Action, signed bool) {
+	for m, b := range actions {
+		if b.Kind != KindPause || b.Carried || tooOldForRemote(b, now) || b.nonce(m) <= v.Lifted || (b.PassedAt == 0 && finished(b)) {
+			continue
+		}
+		if done(m) {
+			signed = signed || b.PassedAt == 0
+		} else if m > n {
+			n, a = m, b
+		}
+	}
+	return n, a, signed
+}
+
+// suspicions counts how often in a row each problem was seen, and since when.
+type suspicions map[string]suspicion
+
+type suspicion struct {
+	times int
+	since time.Time
+}
 
 // look records the problems of one reading and returns one that has been there
-// often enough to be real.
-func (s suspicions) look(problems map[string]string) string {
+// often enough to be real. block is when the own node's newest block was made: as long
+// as that's older than the first sight of a problem, the node may just be stuck.
+func (s suspicions) look(problems map[string]problem, block time.Time) string {
 	for k := range s {
 		if _, ok := problems[k]; !ok {
 			delete(s, k)
@@ -171,8 +203,13 @@ func (s suspicions) look(problems map[string]string) string {
 	}
 	why := ""
 	for k, p := range problems {
-		if s[k]++; s[k] >= readings && (why == "" || p < why) {
-			why = p
+		x := s[k]
+		if x.times++; x.times == 1 {
+			x.since = time.Now()
+		}
+		s[k] = x
+		if x.times >= readings && block.After(x.since) && (why == "" || p.Why < why) {
+			why = p.Why
 		}
 	}
 	return why

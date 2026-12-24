@@ -191,7 +191,8 @@ func testRunner(t *testing.T, url string) *Runner {
 		log: quiet{}, hub: hub, store: st, view: &View{ActiveHash: common.Hash{1}}, remote: NewRemote(56, addr(1)),
 		cfg: Config{Turn: 20 * time.Second, BridgeKey: key, OperatorKey: op}, operator: crypto.PubkeyToAddress(op.PublicKey),
 		openWithdraw: map[uint64]Withdrawal{}, openActions: map[uint64]Action{}, nextAction: 1, nextWithdrawal: 1,
-		done: map[string]common.Hash{}, retry: map[string]backoff{}, logged: map[string]time.Time{}, suspects: suspicions{}, lost: map[string]int{},
+		done: map[string]common.Hash{}, retry: map[string]backoff{}, logged: map[string]time.Time{}, suspects: suspicions{},
+		unpaid: map[common.Address]unpaid{}, agreedAt: time.Now(), blockAt: time.Now().Add(time.Hour),
 	}
 }
 
@@ -223,19 +224,19 @@ func TestFailedPayoutsStop(t *testing.T) {
 		return []any{ReturnState{To: addr(3), FinalizedAt: 1, FinalizedBy: r.hub.Self, Amount: big.NewInt(1)}}
 	})
 	r.view.Active = SetData{Signers: []common.Address{r.hub.Self}, Weights: []uint16{TotalWeight}}
-	tr := newTrack()
-	tr.returns[1] = ret(1, 1)
-	r.tracks = []*track{tr}
-	key := "pay " + tr.minter.Hex() + " 1"
+	r.shareView(r.view, nil)
+	r.expectPayouts(addr(9), 1)
+	l := newPayLoop(context.Background(), r)
+	key := "pay " + addr(9).Hex() + " 1"
 	for range 20 { // as often as it's allowed to, over many hours
-		_ = r.payReturns(context.Background())
-		if b := r.retry[key]; time.Until(b.until) < 2*time.Hour {
+		_ = l.pass()
+		if b := l.retry[key]; time.Until(b.until) < 2*time.Hour {
 			b.until = time.Time{}
-			r.retry[key] = b
+			l.retry[key] = b
 		}
 	}
-	require.Len(t, f.sent, maxLost, "after that, once a day")
-	require.Contains(t, tr.returns, uint64(1), "and it isn't given up")
+	require.Len(t, f.sent, maxTries, "after that, once a day")
+	require.Contains(t, r.unpaid[addr(9)], uint64(1), "and it isn't given up")
 }
 
 // L-7: a large but possible update fits into one transaction.
@@ -393,13 +394,20 @@ func TestPauseDecisions(t *testing.T) {
 }
 
 func TestSuspicions(t *testing.T) {
-	s := suspicions{}
-	a, b := map[string]string{"a": "why a"}, map[string]string{"a": "why a", "b": "why b"}
-	require.Empty(t, s.look(a))
-	require.Empty(t, s.look(b))
-	require.Equal(t, "why a", s.look(b), "b was seen only twice")
-	require.Empty(t, s.look(nil))
-	require.Empty(t, s.look(a))
+	s, later := suspicions{}, time.Now().Add(time.Hour)
+	a, b := map[string]problem{"a": {Why: "why a"}}, map[string]problem{"a": {Why: "why a"}, "b": {Why: "why b"}}
+	require.Empty(t, s.look(a, later))
+	require.Empty(t, s.look(b, later))
+	require.Equal(t, "why a", s.look(b, later), "b was seen only twice")
+	require.Empty(t, s.look(nil, later))
+	stuck := time.Now()
+	require.Empty(t, s.look(a, later))
+
+	// Nothing newer has come in since the first sight: the own node may be stuck.
+	for range 10 {
+		require.Empty(t, s.look(b, stuck))
+	}
+	require.Equal(t, "why a", s.look(b, later))
 }
 
 func TestActionTimes(t *testing.T) {

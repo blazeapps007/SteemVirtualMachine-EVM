@@ -249,8 +249,10 @@ A transfer to BNB must be worth at least **$5** (`TooSmall(least)` says how much
    others follow one by one. The recipient can call `payOut` as a backup.
 
 Confirming never pays. A STEEM recipient gets 100,000 gas and no more, so a contract can't burn the oracles' money. If it needs more or refuses, its
-STEEM stays in custody until it calls `claim(to)`; everyone else has nothing to claim. A module account can't do that, so STEEM sent to one is stuck.
-After three failed transactions for one payout, an oracle tries it only once a day. It always keeps 0.1 STEEM for pause votes.
+STEEM stays in custody until it calls `claim(to)`; everyone else has nothing to claim. SteemVM refuses every payment to a module account, so anything returned to one is stuck,
+and oracles don't try.
+Payouts run beside everything else, so a slow or hopeless one never holds up the confirmations or the alarm. After three failed transactions for one payout, an oracle tries it only once a day;
+after three payouts that failed for one recipient, all of that recipient's wait like that. It always keeps 0.1 STEEM for pause votes and validator sets.
 
 ## 6. Votes
 
@@ -305,22 +307,25 @@ a little BNB.
 - **Turns:** for each item, the listed messengers that hold enough BNB are ordered by
   `keccak256(item, address)`. Each turn lasts 20 seconds (60 on Sepolia) and turns repeat, so only one messenger may send at any moment. A pause has no turns: every messenger sends it at once. If no messenger can,
   any validator in BNB's current set may, from its bridge key; the oracle then moves the gas money there from the operator address.
-- **Stand-down:** before sending, the messenger asks two providers. A delivery in any block, final or not, stops everyone else. One provider alone can't stop a pause. If that
+- **Stand-down:** before sending, the messenger asks two providers, and then checks that it's still its turn. A delivery in any block, final or not, stops everyone else. One provider alone can't stop a pause. If that
   block is dropped, the same messenger goes first again.
-- **Safety:** it simulates every transaction, raises the gas price on the same nonce when it isn't mined, and stops at
-  `ORACLE_MESSENGER_MAX_BNB_PER_DAY`. It never affects price votes, Steem attestations or bridge signing.
+- **Safety:** it simulates every transaction and raises the gas price on the same nonce when it isn't mined. Nonce, gas and price are the middle answers of three providers.
+- **Daily budget** (`ORACLE_MESSENGER_MAX_BNB_PER_DAY`): it covers transfers whose own messenger fee doesn't pay for the gas. Validator sets and votes have a second one of the same size, so transfers
+  can't use it up. A pause has no limit. None of this ever affects price votes, Steem attestations or bridge signing.
 - **Leaving:** switch it off. A messenger may carry its own removal. One whose validator has been jailed or unbonded for an hour is removed.
 - **Removed by thieves:** a messenger that BNB no longer lists, while SteemVM does, leaves and joins again by itself.
 - Users can't deliver their own transfer. If every messenger stops, transfers out wait until one returns.
 
 ## 8. Reading BNB
 
-- A record counts only when **two different providers** report it in a **finalized** block. If they contradict each other, a third is asked
-  and the majority counts; without one, the oracle waits.
-- The list is on the hub, grouped by provider (company), and at least 3 providers must remain. Each validator starts from different ones,
-  chosen by its address. Oracles reload it every hour. Recording an address
+- A record counts only when **two different providers** report it in a **finalized** block. If they contradict each other, or one is stuck, behind or refuses, others are asked until
+  two agree; without that, the oracle waits. After a minute of waiting it warns the operator, because it couldn't notice a theft.
+- A provider's newest block may be at most 3 minutes old. Its chain ID is checked once.
+- The list is on the hub, grouped by provider (company), and at least 3 providers must remain. Names count without case, spaces, dots and dashes, and two names with the same server are one provider.
+  Each validator starts from different ones, in an order that follows from its bridge key, so nobody else can work it out. Oracles reload the list every hour. Recording an address
   doesn't change the list; only a vote does. `ORACLE_EVM_RPCS_<chain id>` replaces it for one operator.
-- Each reading is two plain requests per provider: the finalized height, then `snapshot`. No log queries: most free RPCs refuse them.
+- Each reading is a few plain requests per provider: the newest block, the finalized height, then `snapshot`. No log queries: most free RPCs refuse them. An answer may be 5 MB at most and redirects
+  aren't followed.
 
 ## 9. Limits and safety
 
@@ -330,8 +335,11 @@ a little BNB.
 - **What that means:** without a limit, whoever holds keys with 7500 weight can mint any amount on BNB, and can release everything custody holds, until the oracles pause. In drills that took 28 to 42 seconds, and one transaction is enough for any amount.
 - **Alarm.** Every oracle compares both chains. It looks for a delivery SteemVM never requested, more of a token minted than is locked,
   another contract for a token, **a validator set SteemVM never made**, in use or waiting, **new code nobody voted for** waiting on BNB, and an unpause nobody voted for. Three readings in a row must show it.
-  Then the oracle stops signing, stays stopped after a restart, and votes to pause. The operator clears it with `bridge clear-alarm`.
-- **A node that is behind** can't raise it: over 30 seconds behind, the oracle doesn't compare; over 2 minutes, it does nothing.
+  Then the oracle stops signing, stays stopped after a restart, and votes to pause. If its bridge key is empty, it takes the gas from the operator address.
+- **After an alarm,** the operator clears it with `bridge clear-alarm`. What was wrong is remembered, so the same things don't raise it again, while anything new does. **Once the bridge is paused,** an
+  oracle with an alarm still registers a new bridge key and signs the validator set that brings it in, and nothing else: that's how stolen keys are replaced.
+- **A node that is behind** can't raise it: over 30 seconds behind, the oracle doesn't compare; over 2 minutes, it does nothing. The node must also have made a block since the problem was first seen.
+- **Replacing a bridge key:** `bridge new-key`, send the new address about 1 STEEM, restart the oracle. The old key stays in `ORACLE_STATE_DIR` and signs only the update that replaces it, and a pause.
 - **Pausing** stops new transfers both ways, deliveries, payouts and raises, and deletes a waiting validator set and a waiting upgrade. Signatures, confirmations, new set
   updates and new upgrades go on.
 
@@ -373,8 +381,10 @@ fee it reads two prices that are already on chain, free and without a key: BNB/U
 or old, it asks the oracle's price source (`ORACLE_PRICE_SOURCE`). Without any price, the validator doesn't report that fee; everything else works.
 
 `steem-oracle-go bridge <command>`: `status`, `address`, `start`, `actions`, `approve`, `pause`, `unpause`, `tokens`,
-`add-token`, `close-token`, `open-token`, `set-cap`, `set-daily-limit`, `set-min`, `set-min-usd`, `set-price-feed`, `set-price-rate`, `set-messenger-balance`, `set-bridge-fee`, `add-rpc`, `remove-rpc`, `upgrade`, `clear-alarm`. `run` starts the
-bridge without the Steem oracle, for testnets.
+`add-token`, `close-token`, `open-token`, `set-cap`, `set-daily-limit`, `set-min`, `set-min-usd`, `set-price-feed`, `set-price-rate`, `set-messenger-balance`, `set-bridge-fee`, `add-rpc`, `remove-rpc`, `upgrade`, `new-key`, `clear-alarm`. `run` starts the
+bridge without the Steem oracle, for testnets. `approve` shows the vote and asks before it signs; `--yes` skips the question.
+
+A wrong bridge setting stops only the bridge: the oracle logs it every 10 minutes, and price votes and Steem attestations go on.
 
 ## 12. Deployment
 

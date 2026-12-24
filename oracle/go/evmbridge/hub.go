@@ -6,6 +6,7 @@ import (
 	"errors"
 	"fmt"
 	"math/big"
+	"net/http"
 	"strings"
 	"sync"
 	"time"
@@ -19,6 +20,9 @@ import (
 	"github.com/ethereum/go-ethereum/ethclient"
 	"github.com/ethereum/go-ethereum/rpc"
 )
+
+// nodeTimeout bounds one request to the validator's own node.
+const nodeTimeout = 15 * time.Second
 
 // Hub talks to the contracts on SteemVM through the validator's OWN node.
 type Hub struct {
@@ -38,10 +42,12 @@ type Hub struct {
 
 // OpenHub connects and reads the addresses that never change.
 func OpenHub(ctx context.Context, nodeEVM string, hub common.Address, key *ecdsa.PrivateKey) (*Hub, error) {
-	c, err := ethclient.DialContext(ctx, nodeEVM)
+	// A node that takes the request and never answers must not stop the bridge silently.
+	client, err := rpc.DialOptions(ctx, nodeEVM, rpc.WithHTTPClient(&http.Client{Timeout: nodeTimeout}))
 	if err != nil {
 		return nil, fmt.Errorf("SteemVM EVM RPC %s: %w", nodeEVM, err)
 	}
+	c := ethclient.NewClient(client)
 	h := &Hub{c: c, key: key, Self: crypto.PubkeyToAddress(key.PublicKey), Addr: hub, sets: map[common.Hash]SetData{}, infos: map[uint32]Token{}}
 	if h.chainID, err = c.ChainID(ctx); err != nil {
 		return nil, fmt.Errorf("SteemVM EVM RPC %s: %w", nodeEVM, err)
@@ -307,8 +313,10 @@ func (h *Hub) RPCList(ctx context.Context) ([]RPC, error) {
 	return read1[[]RPC](ctx, h.c, &rpcsABI, h.Rpcs, nil, "list")
 }
 
-// StakesAt recomputes a set from the stake it was made from.
-func (h *Hub) StakesAt(ctx context.Context, block *big.Int) ([]Stake, error) {
+// StakesAt recomputes the set s from the stake it was made from. s may list a validator
+// under any bridge key that validator registered: one that's replaced in the same block
+// is no reason to refuse the set.
+func (h *Hub) StakesAt(ctx context.Context, block *big.Int, s SetData) ([]Stake, error) {
 	out, err := read(ctx, h.c, &setsABI, h.Sets, block, "stakesNow")
 	if err != nil {
 		return nil, err
@@ -328,6 +336,15 @@ func (h *Hub) StakesAt(ctx context.Context, block *big.Int) ([]Stake, error) {
 			}
 			if taken != (common.Address{}) && taken != op {
 				signer = common.BytesToAddress(crypto.Keccak256(word(op))[12:])
+			}
+		}
+		if listed := s.signerOf(op); listed != (common.Address{}) && listed != signer {
+			owner, err := read1[common.Address](ctx, h.c, &setsABI, h.Sets, nil, "operatorOfKey", listed)
+			if err != nil {
+				return nil, err
+			}
+			if owner == op {
+				signer = listed
 			}
 		}
 		stakes[i] = Stake{Signer: signer, Tokens: amounts[i]}
@@ -381,7 +398,7 @@ func (h *Hub) Amount(ctx context.Context, asset uint32, v *big.Int) string {
 	if err != nil {
 		return fmt.Sprintf("%s units of token %d", v, asset)
 	}
-	return UnitsOf(v, t.Decimals) + " " + t.Symbol
+	return UnitsOf(v, t.Decimals) + " " + plain(t.Symbol)
 }
 
 // OnChainError means a transaction was mined and failed, so its gas is gone.
@@ -399,8 +416,16 @@ func (e *OnChainError) Error() string {
 
 func (e *OnChainError) Unwrap() error { return e.Why }
 
-// errNotMined means a transaction was sent and didn't show up in time.
-var errNotMined = errors.New("transaction not mined in time")
+var (
+	// errNotMined means a transaction was sent and didn't show up in time.
+	errNotMined = errors.New("transaction not mined in time")
+	// errNoResult means it was executed, but SteemVM couldn't write the result and made
+	// no receipt: a payout to one of its system accounts ends like this.
+	errNoResult = errors.New("SteemVM refused the result of the transaction")
+)
+
+// noReceiptAfter is how long a receipt may take once the transaction's nonce is used.
+const noReceiptAfter = 8 * time.Second
 
 // Send simulates a call to a SteemVM contract, sends it with the bridge key and
 // waits for it. A call that would fail is never sent, so it costs nothing.
@@ -421,22 +446,34 @@ const maxTxGas = 1 << 24
 // 100,000 at most, so more would mean something is wrong.
 const payGas = 1_000_000
 
-// bridgeKeyReserve stays on the bridge key for signing and pausing (0.1 STEEM):
-// payouts, which strangers can trigger, may not use it up.
+// bridgeKeyReserve stays on the bridge key for pausing and for validator sets (0.1
+// STEEM): transfers, returns and payouts, which strangers cause, may not use it up.
 var bridgeKeyReserve = big.NewInt(100_000_000_000_000_000)
 
-var errReserve = errors.New("the bridge key is almost empty: send it about 1 STEEM. Payouts wait, so it can still sign")
+// vital are the calls the reserve is for.
+var vital = map[string]bool{"signAction": true, "propose": true, "signSet": true, "confirmSetUpdate": true, "registerBridgeKey": true, "startSetUpdate": true}
+
+var errReserve = errors.New("the bridge key is almost empty: send it about 1 STEEM. What's left is kept for pausing and for validator sets")
 
 // PayOut pays a finalized return with a gas limit nobody else can raise.
 func (h *Hub) PayOut(ctx context.Context, minter common.Address, number uint64) error {
-	have, err := h.c.BalanceAt(ctx, h.Self, nil)
-	if err != nil {
-		return err
-	}
-	if have.Cmp(bridgeKeyReserve) < 0 {
-		return errReserve
-	}
 	return h.send(ctx, h.key, 0, payGas, &hubABI, h.Addr, "payOut", minter, bigU(number))
+}
+
+// A refill is what the operator address gives the bridge key during an alarm: whoever
+// stole that key can empty it, and an empty key can't vote to pause.
+var (
+	refillBelow = big.NewInt(20_000_000_000_000_000) // 0.02 STEEM
+	refill      = big.NewInt(50_000_000_000_000_000)
+)
+
+// Refill tops the bridge key up from another key if it has too little to vote.
+func (h *Hub) Refill(ctx context.Context, from *ecdsa.PrivateKey) (bool, error) {
+	have, err := h.c.BalanceAt(ctx, h.Self, nil)
+	if err != nil || have.Cmp(refillBelow) >= 0 {
+		return false, err
+	}
+	return true, h.submit(ctx, from, 0, maxTxGas, h.Self, refill, "gas for the bridge key", nil)
 }
 
 // listingGas is what the vote that completes a listing needs on top: it creates
@@ -455,10 +492,23 @@ func (h *Hub) send(ctx context.Context, key *ecdsa.PrivateKey, spare, limit uint
 	if err != nil {
 		return fmt.Errorf("%s: %w", method, err)
 	}
+	if key == h.key && !vital[method] {
+		have, err := h.c.BalanceAt(ctx, h.Self, nil)
+		if err != nil {
+			return err
+		}
+		if have.Cmp(bridgeKeyReserve) < 0 {
+			return errReserve
+		}
+	}
+	return h.submit(ctx, key, spare, limit, to, nil, method, data)
+}
+
+func (h *Hub) submit(ctx context.Context, key *ecdsa.PrivateKey, spare, limit uint64, to common.Address, value *big.Int, method string, data []byte) error {
 	h.sendMu.Lock()
 	defer h.sendMu.Unlock()
 	for try := 0; ; try++ {
-		err := h.sendOnce(ctx, key, spare, limit, to, method, data)
+		err := h.sendOnce(ctx, key, spare, limit, to, value, method, data)
 		if err == nil || try == 5 || !nonceClash(err) || !sleep(ctx, 4*time.Second) {
 			return err
 		}
@@ -484,9 +534,9 @@ func gasLimit(estimate, spare, limit uint64) (uint64, error) {
 	return min(estimate+estimate/2+spare, limit), nil
 }
 
-func (h *Hub) sendOnce(ctx context.Context, key *ecdsa.PrivateKey, spare, limit uint64, to common.Address, method string, data []byte) error {
+func (h *Hub) sendOnce(ctx context.Context, key *ecdsa.PrivateKey, spare, limit uint64, to common.Address, value *big.Int, method string, data []byte) error {
 	from := crypto.PubkeyToAddress(key.PublicKey)
-	call := ethereum.CallMsg{From: from, To: &to, Data: data}
+	call := ethereum.CallMsg{From: from, To: &to, Data: data, Value: value}
 	gas, err := h.c.EstimateGas(ctx, call)
 	if err != nil {
 		return fmt.Errorf("%s: %w", method, explain(err))
@@ -504,7 +554,7 @@ func (h *Hub) sendOnce(ctx context.Context, key *ecdsa.PrivateKey, spare, limit 
 		return err
 	}
 	tx, err := types.SignNewTx(key, types.LatestSignerForChainID(h.chainID), &types.LegacyTx{
-		Nonce: nonce, GasPrice: price, Gas: gas, To: &to, Data: data,
+		Nonce: nonce, GasPrice: price, Gas: gas, To: &to, Data: data, Value: value,
 	})
 	if err != nil {
 		return err
@@ -513,6 +563,7 @@ func (h *Hub) sendOnce(ctx context.Context, key *ecdsa.PrivateKey, spare, limit 
 		return fmt.Errorf("%s: %w", method, err)
 	}
 	deadline := time.Now().Add(45 * time.Second)
+	var used time.Time // since when a transaction with this nonce is in a block
 	for time.Now().Before(deadline) {
 		if r, err := h.c.TransactionReceipt(ctx, tx.Hash()); err == nil {
 			if r.Status != types.ReceiptStatusSuccessful {
@@ -524,6 +575,13 @@ func (h *Hub) sendOnce(ctx context.Context, key *ecdsa.PrivateKey, spare, limit 
 				return fmt.Errorf("%s: %w", method, failed)
 			}
 			return nil
+		}
+		if n, err := h.c.NonceAt(ctx, from, nil); err == nil && n > nonce {
+			if used.IsZero() {
+				used = time.Now()
+			} else if time.Since(used) > noReceiptAfter {
+				return fmt.Errorf("%s %s: %w", method, tx.Hash(), errNoResult)
+			}
 		}
 		if !sleep(ctx, 700*time.Millisecond) {
 			return ctx.Err()

@@ -51,12 +51,12 @@ func listTokens(ctx context.Context, h *Hub, out io.Writer) error {
 			return err
 		}
 		d := t.Info.Decimals
-		here, there := t.Info.Symbol, "w"+t.Info.Symbol
+		here, there := plain(t.Info.Symbol), "w"+plain(t.Info.Symbol)
 		if t.Info.ChainId == h.RemoteChainID {
 			here, there = there, here
 		}
 		fmt.Fprintf(out, "%d  %s  %d:%s%s\n   on SteemVM %-8s %s\n   on BNB     %-8s %s\n   cap %s, daily limit %s, minimum %s\n",
-			id, t.Info.Symbol, t.Info.ChainId, t.Info.Token, closed(t), here, t.SvmToken, there, t.RemoteToken,
+			id, plain(t.Info.Symbol), t.Info.ChainId, t.Info.Token, closed(t), here, t.SvmToken, there, t.RemoteToken,
 			LimitOf(limitCap, d), LimitOf(limit, d), UnitsOf(t.MinAmount, d))
 		least, err := h.Minimum(ctx, id)
 		if err != nil {
@@ -106,7 +106,7 @@ func openRemote(ctx context.Context, cfg Config, h *Hub) (*Remote, error) {
 			return nil, err
 		}
 	}
-	remote := NewRemote(h.RemoteChainID, h.Self)
+	remote := NewRemote(h.RemoteChainID, orderOf(cfg.BridgeKey))
 	return remote, remote.Load(rpcs)
 }
 
@@ -137,16 +137,9 @@ func inspectToken(ctx context.Context, cfg Config, h *Hub, chain uint64, addr co
 		if remote, err = openRemote(ctx, cfg, h); err != nil {
 			return t, err
 		}
-		var got []Token
-		got, _, err = onTwo(ctx, remote, func(ctx context.Context, c *ethclient.Client) (Token, error) {
+		t, err = agreeing(ctx, remote, func(ctx context.Context, c *ethclient.Client) (Token, error) {
 			return tokenFacts(ctx, c, chain, addr)
 		})
-		if err == nil {
-			if got[0] != got[1] {
-				return t, errDisagree
-			}
-			t = got[0]
-		}
 	default:
 		return t, fmt.Errorf("chain %d is neither SteemVM (%d) nor the other side (%d)", chain, h.chainID, h.RemoteChainID)
 	}
@@ -154,7 +147,7 @@ func inspectToken(ctx context.Context, cfg Config, h *Hub, chain uint64, addr co
 		return t, fmt.Errorf("%s on chain %d isn't a readable token: %w", addr, chain, err)
 	}
 	if t.Decimals > 18 || t.Symbol == "" || t.Name == "" {
-		return t, fmt.Errorf("%s has %d decimals and symbol %q: the bridge can't take it", addr, t.Decimals, t.Symbol)
+		return t, fmt.Errorf("%s has %d decimals and symbol %+q: the bridge can't take it", addr, t.Decimals, t.Symbol)
 	}
 	return t, nil
 }
@@ -172,7 +165,7 @@ func describeToken(ctx context.Context, cfg Config, h *Hub, args []string) (uint
 	}
 	for _, t := range list {
 		if t.Info.ChainId == chain && t.Info.Token == addr {
-			return 0, common.Hash{}, fmt.Errorf("%s is on the list already", t.Info.Symbol)
+			return 0, common.Hash{}, fmt.Errorf("%s is on the list already", plain(t.Info.Symbol))
 		}
 	}
 	t, err := inspectToken(ctx, cfg, h, chain, addr)

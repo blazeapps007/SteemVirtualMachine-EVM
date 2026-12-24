@@ -198,9 +198,7 @@ func run(logger log.Logger) error {
 	}
 
 	// The bridge to BNB Chain (opt-in), likewise; see evmbridge.go.
-	if err := startBridge(ctx, logger, stateDir, external); err != nil {
-		return err
-	}
+	startBridge(ctx, logger, stateDir, external)
 
 	return relayer.Run(ctx, logger, clientCtx, nodeRPC, cfg, stateDir, priceSource, gasPrices)
 }

@@ -78,14 +78,14 @@ func TestOneGasPrice(t *testing.T) {
 	require.Equal(t, int64(72_000_000), price.Int64())
 
 	m := &messengerLoop{Runner: l.Runner, ctx: context.Background(), last: map[common.Address]lastTx{}}
-	sent := func(free bool) *big.Int {
+	sent := func(p purse) *big.Int {
 		for _, f := range nodes {
 			f.sent = nil
 			f.constant(minterABI, "paused", false)
 		}
 		data, err := minterABI.Pack("paused")
 		require.NoError(t, err)
-		_, err = m.sendRemote(remoteTx{key: l.cfg.OperatorKey, to: addr(9), data: data, value: new(big.Int), free: free}, 5*time.Second)
+		_, err = m.sendRemote(remoteTx{key: l.cfg.OperatorKey, to: addr(9), data: data, value: new(big.Int), purse: p}, 5*time.Second)
 		require.NoError(t, err)
 		for _, f := range nodes {
 			if len(f.sent) > 0 {
@@ -95,12 +95,12 @@ func TestOneGasPrice(t *testing.T) {
 		t.Fatal("nothing was sent")
 		return nil
 	}
-	require.Equal(t, percent(price, sendPrice), sent(false))
+	require.Equal(t, percent(price, sendPrice), sent(forTransfers))
 	fee, err := l.estimate(l.view.Active.Weights)
 	require.NoError(t, err)
-	paid := new(big.Int).Mul(sent(false), big.NewInt(gasOfDelivery(l.view.Active.Weights)))
+	paid := new(big.Int).Mul(sent(forTransfers), big.NewInt(gasOfDelivery(l.view.Active.Weights)))
 	require.Positive(t, fee.Cmp(paid.Mul(paid, big.NewInt(1000))), "1000 STEEM per coin: the fee covers the gas")
-	require.GreaterOrEqual(t, sent(true).Cmp(percent(price, sendPrice)), 0, "a pause never pays less")
+	require.GreaterOrEqual(t, sent(noLimit).Cmp(percent(price, sendPrice)), 0, "a pause never pays less")
 
 	require.NoError(t, l.remote.Load(list[1:3]))
 	price, err = l.remote.GasPrice(context.Background())

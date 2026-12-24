@@ -84,7 +84,7 @@ type feeLoop struct {
 func (r *Runner) runFees(ctx context.Context) {
 	l := &feeLoop{Runner: r, ctx: ctx, claimed: map[string]time.Time{}}
 	for sleep(ctx, l.pause()) {
-		if err := l.pass(); err != nil && ctx.Err() == nil {
+		if err := guarded(l.pass); err != nil && ctx.Err() == nil {
 			r.logEvery("fees", 10*time.Minute, "bridge fees", err)
 		}
 	}
@@ -154,6 +154,9 @@ func (l *feeLoop) estimate(weights []uint16) (*big.Int, error) {
 			return nil, err
 		}
 		l.coin, l.coinFrom, l.coinAt = p, from, time.Now()
+		l.messengerMu.Lock()
+		l.shared.coin = p // the messenger works out with it what a transfer's fee pays for
+		l.messengerMu.Unlock()
 	}
 	price, err := l.remote.GasPrice(l.ctx)
 	if err != nil {
