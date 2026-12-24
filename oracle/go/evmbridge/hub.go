@@ -27,8 +27,8 @@ type Hub struct {
 	key     *ecdsa.PrivateKey // bridge key
 	Self    common.Address
 
-	Addr, Votes, Sets, Rpcs, Tokens, Custody common.Address
-	RemoteChainID                            uint64
+	Addr, Votes, Fees, Sets, Rpcs, Tokens, Custody common.Address
+	RemoteChainID                                  uint64
 
 	sendMu sync.Mutex
 	setMu  sync.Mutex
@@ -49,7 +49,7 @@ func OpenHub(ctx context.Context, nodeEVM string, hub common.Address, key *ecdsa
 	for _, f := range []struct {
 		name string
 		to   *common.Address
-	}{{"votes", &h.Votes}, {"sets", &h.Sets}, {"rpcs", &h.Rpcs}, {"tokens", &h.Tokens}, {"custody", &h.Custody}} {
+	}{{"votes", &h.Votes}, {"feeBook", &h.Fees}, {"sets", &h.Sets}, {"rpcs", &h.Rpcs}, {"tokens", &h.Tokens}, {"custody", &h.Custody}} {
 		if *f.to, err = read1[common.Address](ctx, c, &hubABI, hub, nil, f.name); err != nil {
 			return nil, fmt.Errorf("bridge hub %s: %w", hub, err)
 		}
@@ -289,14 +289,14 @@ func (h *Hub) Signatures(ctx context.Context, digest common.Hash) ([]common.Addr
 	return out[0].([]common.Address), *abi.ConvertType(out[1], new([]Sig)).(*[]Sig), out[2].(uint64), nil
 }
 
-func (h *Hub) Relayers(ctx context.Context) (map[common.Address]RelayerInfo, error) {
-	out, err := read(ctx, h.c, &hubABI, h.Addr, nil, "relayers")
+func (h *Hub) Messengers(ctx context.Context) (map[common.Address]MessengerInfo, error) {
+	out, err := read(ctx, h.c, &hubABI, h.Addr, nil, "messengers")
 	if err != nil {
 		return nil, err
 	}
 	list := out[0].([]common.Address)
-	infos := *abi.ConvertType(out[1], new([]RelayerInfo)).(*[]RelayerInfo)
-	m := make(map[common.Address]RelayerInfo, len(list))
+	infos := *abi.ConvertType(out[1], new([]MessengerInfo)).(*[]MessengerInfo)
+	m := make(map[common.Address]MessengerInfo, len(list))
 	for i, a := range list {
 		m[a] = infos[i]
 	}

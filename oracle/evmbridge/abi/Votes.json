@@ -11,7 +11,7 @@
 {"type":"function","name":"pass","inputs":[{"name":"number","type":"uint256","internalType":"uint256"}],"outputs":[{"name":"","type":"bool","internalType":"bool"}],"stateMutability":"nonpayable"},
 {"type":"function","name":"pauseNonce","inputs":[],"outputs":[{"name":"","type":"uint256","internalType":"uint256"}],"stateMutability":"view"},
 {"type":"function","name":"propose","inputs":[{"name":"kind","type":"uint8","internalType":"uint8"},{"name":"target","type":"address","internalType":"address"},{"name":"value","type":"uint256","internalType":"uint256"}],"outputs":[{"name":"number","type":"uint256","internalType":"uint256"}],"stateMutability":"nonpayable"},
-{"type":"function","name":"proposeRelayer","inputs":[{"name":"kind","type":"uint8","internalType":"uint8"},{"name":"relayer","type":"address","internalType":"address"},{"name":"by","type":"address","internalType":"address"}],"outputs":[{"name":"","type":"uint256","internalType":"uint256"}],"stateMutability":"nonpayable"},
+{"type":"function","name":"proposeMessenger","inputs":[{"name":"kind","type":"uint8","internalType":"uint8"},{"name":"messenger","type":"address","internalType":"address"},{"name":"by","type":"address","internalType":"address"}],"outputs":[{"name":"","type":"uint256","internalType":"uint256"}],"stateMutability":"nonpayable"},
 {"type":"function","name":"raiseDelay","inputs":[],"outputs":[{"name":"","type":"uint256","internalType":"uint256"}],"stateMutability":"view"},
 {"type":"function","name":"rpcs","inputs":[],"outputs":[{"name":"","type":"address","internalType":"contract SvmBridgeRpcs"}],"stateMutability":"view"},
 {"type":"function","name":"sets","inputs":[],"outputs":[{"name":"","type":"address","internalType":"contract SvmBridgeSets"}],"stateMutability":"view"},

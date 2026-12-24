@@ -250,12 +250,12 @@ func TestAlarmNeedsThreeReadings(t *testing.T) {
 	f, url := newFake(t)
 	r := testRunner(t, url)
 	known := false
-	real5 := Delivery{Id: big.NewInt(5), To: addr(2), Relayer: addr(3), BlockNumber: 1, Amount: big.NewInt(1)}
+	real5 := Delivery{Id: big.NewInt(5), To: addr(2), Messenger: addr(3), BlockNumber: 1, Amount: big.NewInt(1)}
 	f.view(hubABI, "withdrawal", func([]any) []any {
 		if known {
-			return []any{Withdrawal{To: addr(2), Amount: big.NewInt(1), Fee: new(big.Int)}}
+			return []any{Withdrawal{To: addr(2), Amount: big.NewInt(1), BridgeFee: new(big.Int), Fee: new(big.Int)}}
 		}
-		return []any{Withdrawal{Amount: new(big.Int), Fee: new(big.Int)}}
+		return []any{Withdrawal{Amount: new(big.Int), BridgeFee: new(big.Int), Fee: new(big.Int)}}
 	})
 	ctx, tr, none := context.Background(), newTrack(), &agreed{}
 
@@ -316,7 +316,9 @@ func TestReadsAreBatched(t *testing.T) {
 		}
 		return []any{a}
 	})
-	f.view(hubABI, "withdrawal", func(in []any) []any { return []any{Withdrawal{Amount: in[0].(*big.Int), Fee: new(big.Int)}} })
+	f.view(hubABI, "withdrawal", func(in []any) []any {
+		return []any{Withdrawal{Amount: in[0].(*big.Int), BridgeFee: new(big.Int), Fee: new(big.Int)}}
+	})
 	r.view.Actions, r.view.LastID = 1000, 1000
 	require.NoError(t, r.readActions(context.Background()))
 	require.Len(t, r.openActions, 1000)
@@ -416,13 +418,13 @@ func TestActionTimes(t *testing.T) {
 	require.NotEqual(t, actionGroup(KindPause, common.Address{}), actionGroup(KindUnpause, common.Address{}))
 }
 
-// loop is a relayer over two providers, a and b.
-func testLoop(t *testing.T, r *Runner, a, b string) *relayLoop {
+// loop is a messenger over two providers, a and b.
+func testLoop(t *testing.T, r *Runner, a, b string) *messengerLoop {
 	require.NoError(t, r.remote.Load([]RPC{{Provider: "a", Url: a, Active: true}, {Provider: "b", Url: b, Active: true}}))
 	v := *r.view
 	v.Minter = addr(9)
-	return &relayLoop{Runner: r, ctx: context.Background(), v: &v, items: map[string]*relayItem{}, wait: map[string]backoff{},
-		last: map[common.Address]lastTx{}, relayers: map[common.Address]RelayerInfo{}, queue: map[string]queueEntry{}}
+	return &messengerLoop{Runner: r, ctx: context.Background(), v: &v, items: map[string]*messengerItem{}, wait: map[string]backoff{},
+		last: map[common.Address]lastTx{}, messengers: map[common.Address]MessengerInfo{}, queue: map[string]queueEntry{}}
 }
 
 func pauseReady(f *fakeNode, set SetData) {
@@ -437,7 +439,7 @@ func TestOneProviderCantStopAPause(t *testing.T) {
 		t.Run(name, func(t *testing.T) {
 			f, url := newFake(t)
 			r := testRunner(t, url)
-			r.cfg.RelayerMaxCost = big.NewInt(1)
+			r.cfg.MessengerMaxCost = big.NewInt(1)
 			set := SetData{Nonce: 1, Signers: []common.Address{r.hub.Self}, Weights: []uint16{TotalWeight}}
 			pauseReady(f, set)
 			r.hub.sets[SetHash(set.set())] = set
@@ -456,14 +458,14 @@ func TestOneProviderCantStopAPause(t *testing.T) {
 					return down || asked != 1, common.Address{}, nil
 				},
 				pack: func() ([]byte, error) { return []byte{1, 2, 3, 4}, nil }}
-			err := l.tryJob(RelayerInfo{Status: relayerListed}, j)
+			err := l.tryJob(MessengerInfo{Status: messengerListed}, j)
 			require.NoError(t, err)
 			require.NotEmpty(t, f.sent, "the pause was sent")
 		})
 	}
 }
 
-// H-4: with the relayer list on BNB emptied, a set member still carries the pause.
+// H-4: with the messenger list on BNB emptied, a set member still carries the pause.
 func TestMemberCarriesAPause(t *testing.T) {
 	f, url := newFake(t)
 	r := testRunner(t, url)
@@ -471,33 +473,33 @@ func TestMemberCarriesAPause(t *testing.T) {
 	pauseReady(f, set)
 	r.hub.sets[SetHash(set.set())] = set
 	l := testLoop(t, r, url, url)
-	f.refuse[r.operator] = "OnlyRelayer"
+	f.refuse[r.operator] = "OnlyMessenger"
 	j := job{key: "pause", urgent: true,
 		needed: func(context.Context, *ethclient.Client) (bool, common.Address, error) {
 			return true, common.Address{}, nil
 		},
 		pack: func() ([]byte, error) { return []byte{1, 2, 3, 4}, nil }}
-	require.NoError(t, l.tryJob(RelayerInfo{Status: relayerListed}, j))
+	require.NoError(t, l.tryJob(MessengerInfo{Status: messengerListed}, j))
 	who, err := types.Sender(types.LatestSignerForChainID(big.NewInt(56)), f.sent[0])
 	require.NoError(t, err)
 	require.Equal(t, r.hub.Self, who)
 
-	// Any other job stays with the relayer.
+	// Any other job stays with the messenger.
 	f.sent, j.urgent, j.self, j.key = nil, false, true, "x"
-	require.Error(t, l.tryJob(RelayerInfo{Status: relayerListed}, j))
+	require.Error(t, l.tryJob(MessengerInfo{Status: messengerListed}, j))
 	require.Empty(t, f.sent)
 }
 
-// After a theft emptied BNB's list, the relayer notices and starts over.
-func TestRelayerNoticesItIsGone(t *testing.T) {
+// After a theft emptied BNB's list, the messenger notices and starts over.
+func TestMessengerNoticesItIsGone(t *testing.T) {
 	f, url := newFake(t)
 	r := testRunner(t, url)
 	l := testLoop(t, r, url, url)
-	me := RelayerInfo{Status: relayerListed}
+	me := MessengerInfo{Status: messengerListed}
 	for _, c := range []struct {
 		listed, want bool
 	}{{true, false}, {false, false}, {true, false}, {false, false}, {false, true}} {
-		f.constant(minterABI, "isRelayer", c.listed)
+		f.constant(minterABI, "isMessenger", c.listed)
 		l.listedAt = time.Time{}
 		gone, err := l.gone(me)
 		require.NoError(t, err)
@@ -506,6 +508,24 @@ func TestRelayerNoticesItIsGone(t *testing.T) {
 	gone, err := l.gone(me)
 	require.NoError(t, err)
 	require.False(t, gone, "not every two seconds")
+}
+
+// A messenger that just joined takes turns at once, not after the next minute.
+func TestNewMessengerCountsAtOnce(t *testing.T) {
+	f, url := newFake(t)
+	r := testRunner(t, url)
+	l := testLoop(t, r, url, url)
+	f.constant(hubABI, "messengerMinBalance", big.NewInt(1))
+	l.messengers[addr(7)] = MessengerInfo{Status: messengerListed}
+	require.NoError(t, l.refreshBalances())
+	require.Equal(t, []common.Address{addr(7)}, l.eligible())
+	asked := f.requests
+	require.NoError(t, l.refreshBalances())
+	require.Equal(t, asked, f.requests, "nothing changed")
+	l.messengers[addr(8)] = MessengerInfo{Status: messengerListed}
+	l.messengers[addr(9)] = MessengerInfo{Status: messengerPending}
+	require.NoError(t, l.refreshBalances())
+	require.ElementsMatch(t, []common.Address{addr(7), addr(8)}, l.eligible())
 }
 
 // Who carries what: the job list, without a node.
@@ -524,16 +544,16 @@ func TestJobs(t *testing.T) {
 	passed := func(kind uint8, target common.Address, value int64, ago time.Duration) Action {
 		return Action{Kind: kind, Target: target, CreatedAt: at(ago), PassedAt: at(ago), Value: big.NewInt(value)}
 	}
-	s := relayView{actions: map[uint64]Action{
+	s := messengerView{actions: map[uint64]Action{
 		1: passed(KindPause, common.Address{}, 0, 49*time.Hour), // too old for BNB
 		2: passed(KindPause, common.Address{}, 0, time.Minute),
-		3: passed(KindSetCap, assetTarget(0), 200, time.Hour),    // a raise the pause ended
-		4: passed(KindSetCap, assetTarget(0), 50, time.Hour),     // lowering always works
-		5: passed(KindRemoveRelayer, r.operator, 0, time.Minute), // my own removal
-		6: passed(KindRemoveRelayer, addr(20), 0, time.Minute),   // somebody else's
-		7: passed(KindMigrate, addr(21), 0, 15*24*time.Hour),     // too old
+		3: passed(KindSetCap, assetTarget(0), 200, time.Hour),      // a raise the pause ended
+		4: passed(KindSetCap, assetTarget(0), 50, time.Hour),       // lowering always works
+		5: passed(KindRemoveMessenger, r.operator, 0, time.Minute), // my own removal
+		6: passed(KindRemoveMessenger, addr(20), 0, time.Minute),   // somebody else's
+		7: passed(KindMigrate, addr(21), 0, 15*24*time.Hour),       // too old
 	}, tokens: map[uint32]TokenRow{}}
-	keys := func(me RelayerInfo, alarmed bool) []string {
+	keys := func(me MessengerInfo, alarmed bool) []string {
 		// Reading the queue on BNB isn't part of this test.
 		for n, a := range s.actions {
 			l.queue[l.v.Minter.Hex()+" "+bigU(a.nonce(n)).String()] = queueEntry{readAt: time.Now()}
@@ -546,18 +566,18 @@ func TestJobs(t *testing.T) {
 		}
 		return out
 	}
-	require.Equal(t, []string{"2"}, keys(RelayerInfo{}, false), "no relayer: only the pause")
-	require.Equal(t, []string{"2", "5"}, keys(RelayerInfo{Status: relayerLeaving}, false), "L-8: and its own removal")
-	l.cfg.Relayer = true
-	require.Equal(t, []string{"2"}, keys(RelayerInfo{Status: relayerListed}, true), "an alarm stops everything else")
-	require.Equal(t, []string{"2", "4", "5", "6"}, keys(RelayerInfo{Status: relayerListed}, false))
+	require.Equal(t, []string{"2"}, keys(MessengerInfo{}, false), "no messenger: only the pause")
+	require.Equal(t, []string{"2", "5"}, keys(MessengerInfo{Status: messengerLeaving}, false), "L-8: and its own removal")
+	l.cfg.Messenger = true
+	require.Equal(t, []string{"2"}, keys(MessengerInfo{Status: messengerListed}, true), "an alarm stops everything else")
+	require.Equal(t, []string{"2", "4", "5", "6"}, keys(MessengerInfo{Status: messengerListed}, false))
 
-	// Without another relayer a member acts at once, otherwise it lets them go first.
-	jobs, err := l.jobs(RelayerInfo{}, s, false)
+	// Without another messenger a member acts at once, otherwise it lets them go first.
+	jobs, err := l.jobs(MessengerInfo{}, s, false)
 	require.NoError(t, err)
 	require.False(t, time.Now().Before(jobs[0].since))
-	l.relayers[addr(8)] = RelayerInfo{Status: relayerListed}
-	jobs, err = l.jobs(RelayerInfo{}, s, false)
+	l.messengers[addr(8)] = MessengerInfo{Status: messengerListed}
+	jobs, err = l.jobs(MessengerInfo{}, s, false)
 	require.NoError(t, err)
 	wait := jobs[0].since.Sub(unix(s.actions[2].PassedAt))
 	require.GreaterOrEqual(t, wait, l.cfg.Turn)

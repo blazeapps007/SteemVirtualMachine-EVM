@@ -17,6 +17,7 @@ import (
 var coinGeckoIDs = map[string]string{
 	"STEEM": "steem",
 	"SBD":   "steem-dollars",
+	"BNB":   "binancecoin", // for the bridge's messenger fee
 }
 
 // CoinGeckoClient is a minimal CoinGecko client, used only to price

@@ -4,9 +4,10 @@ import (
 	"context"
 	"errors"
 	"fmt"
-	"math/big"
+	"math"
 	"os"
 	"os/signal"
+	"strconv"
 	"strings"
 	"syscall"
 
@@ -16,6 +17,7 @@ import (
 	"github.com/ethereum/go-ethereum/crypto"
 
 	"steemvm/oracle/go/evmbridge"
+	"steemvm/oracle/go/relayer"
 )
 
 // Bridge to BNB Chain (docs/evm-bridge/SPEC.md, oracle/PROTOCOL.md):
@@ -25,11 +27,11 @@ import (
 //	ORACLE_BRIDGE_KEY               its own private key; made and kept in the state dir if empty
 //	ORACLE_NODE_EVM_RPC             the validator's own node, EVM JSON-RPC (default http://steemvm:8545)
 //	ORACLE_EVM_RPCS_<chain id>      own RPC addresses instead of the shared list on the hub
-//	ORACLE_RELAYER_ENABLED          "true" to also deliver transfers to BNB (default false)
-//	ORACLE_RELAYER_MIN_FEE          skip transfers that pay less STEEM than this (default 0.1)
-//	ORACLE_RELAYER_PAYEE            who gets the fees (default the operator address)
-//	ORACLE_RELAYER_MAX_BNB_PER_DAY  most BNB to spend on gas per day (default 0.01)
-func bridgeConfig(stateDir string) (evmbridge.Config, error) {
+//	ORACLE_BRIDGE_PAYEE             who gets this validator's bridge fees (default the operator address)
+//	ORACLE_BRIDGE_COIN_PRICE        STEEM per BNB, for test networks; empty = ask ORACLE_PRICE_SOURCE
+//	ORACLE_MESSENGER_ENABLED        "true" to also deliver transfers to BNB (default false)
+//	ORACLE_MESSENGER_MAX_BNB_PER_DAY most BNB to spend on gas per day (default 0.01)
+func bridgeConfig(stateDir string, prices relayer.ExternalPriceClient) (evmbridge.Config, error) {
 	cfg := evmbridge.Config{
 		NodeEVM: envOr("ORACLE_NODE_EVM_RPC", "http://steemvm:8545"), StateDir: stateDir,
 	}
@@ -40,7 +42,7 @@ func bridgeConfig(stateDir string) (evmbridge.Config, error) {
 	cfg.Hub = common.HexToAddress(hub)
 
 	// The operator key registers the bridge key and is this validator's address as
-	// a relayer on BNB.
+	// a messenger on BNB.
 	clientCtx, err := newClientContext()
 	if err != nil {
 		return cfg, err
@@ -85,38 +87,57 @@ func bridgeConfig(stateDir string) (evmbridge.Config, error) {
 		}
 	}
 
-	if cfg.Relayer, err = envBool("ORACLE_RELAYER_ENABLED", false); err != nil {
+	if cfg.Messenger, err = envBool("ORACLE_MESSENGER_ENABLED", false); err != nil {
 		return cfg, err
 	}
-	for _, a := range []struct {
-		name, def string
-		to        **big.Int
-	}{
-		{"ORACLE_RELAYER_MIN_FEE", "0.1", &cfg.RelayerMinFee},
-		{"ORACLE_RELAYER_MAX_BNB_PER_DAY", "0.01", &cfg.RelayerMaxCost},
-	} {
-		if *a.to, err = evmbridge.ParseUnits(envOr(a.name, a.def)); err != nil {
-			return cfg, fmt.Errorf("%s: %w", a.name, err)
-		}
+	if cfg.MessengerMaxCost, err = evmbridge.ParseUnits(envOr("ORACLE_MESSENGER_MAX_BNB_PER_DAY", "0.01")); err != nil {
+		return cfg, fmt.Errorf("ORACLE_MESSENGER_MAX_BNB_PER_DAY: %w", err)
 	}
-	if p := strings.TrimSpace(os.Getenv("ORACLE_RELAYER_PAYEE")); p != "" {
+	if p := strings.TrimSpace(os.Getenv("ORACLE_BRIDGE_PAYEE")); p != "" {
 		if !common.IsHexAddress(p) {
-			return cfg, errors.New("ORACLE_RELAYER_PAYEE must be a 0x address")
+			return cfg, errors.New("ORACLE_BRIDGE_PAYEE must be a 0x address")
 		}
-		cfg.RelayerPayee = common.HexToAddress(p)
+		cfg.Payee = common.HexToAddress(p)
 	}
-	return cfg, nil
+	cfg.CoinPrice, err = coinPrice(prices)
+	return cfg, err
 }
 
-// startBridge runs the bridge beside the relayer when ORACLE_BRIDGE_ENABLED is
+// coinPrice tells how much STEEM one BNB is worth: a fixed number on test networks,
+// otherwise from the price source this oracle already uses. Nil if there is none.
+func coinPrice(prices relayer.ExternalPriceClient) (func() (float64, error), error) {
+	if s := strings.TrimSpace(os.Getenv("ORACLE_BRIDGE_COIN_PRICE")); s != "" {
+		p, err := strconv.ParseFloat(s, 64)
+		if err != nil || !(p > 0) || math.IsInf(p, 0) {
+			return nil, fmt.Errorf("ORACLE_BRIDGE_COIN_PRICE: %q is not a price", s)
+		}
+		return func() (float64, error) { return p, nil }, nil
+	}
+	if prices == nil {
+		return nil, nil
+	}
+	return func() (float64, error) {
+		usd, err := prices.FetchUSDPrices([]string{"BNB", "STEEM"})
+		if err != nil {
+			return 0, err
+		}
+		bnb, steem := usd["BNB"], usd["STEEM"]
+		if bnb.IsNil() || steem.IsNil() || !bnb.IsPositive() || !steem.IsPositive() {
+			return 0, errors.New("the price source has no price for BNB or STEEM")
+		}
+		return bnb.Quo(steem).Float64()
+	}, nil
+}
+
+// startBridge runs the bridge beside the Steem relayer when ORACLE_BRIDGE_ENABLED is
 // true. A wrong setting stops the oracle from starting; an unreachable node
 // doesn't, and is retried.
-func startBridge(ctx context.Context, logger log.Logger, stateDir string) error {
+func startBridge(ctx context.Context, logger log.Logger, stateDir string, prices relayer.ExternalPriceClient) error {
 	enabled, err := envBool("ORACLE_BRIDGE_ENABLED", false)
 	if err != nil || !enabled {
 		return err
 	}
-	cfg, err := bridgeConfig(stateDir)
+	cfg, err := bridgeConfig(stateDir, prices)
 	if err != nil {
 		return err
 	}
@@ -132,7 +153,11 @@ func bridgeCommand(logger log.Logger, args []string) error {
 	}
 	ctx, stop := signal.NotifyContext(context.Background(), syscall.SIGINT, syscall.SIGTERM)
 	defer stop()
-	cfg, err := bridgeConfig(envOr("ORACLE_STATE_DIR", "/oracle-data"))
+	prices, err := externalPrices(logger)
+	if err != nil {
+		return err
+	}
+	cfg, err := bridgeConfig(envOr("ORACLE_STATE_DIR", "/oracle-data"), prices)
 	if err != nil {
 		return err
 	}

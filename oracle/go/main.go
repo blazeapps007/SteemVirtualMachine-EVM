@@ -172,31 +172,12 @@ func run(logger log.Logger) error {
 	// disabled — a missed whitelisted price pair is a missed duty and counts
 	// toward jailing/slashing the same as skipping it any other way.
 	gasPrices := envOr("ORACLE_GAS_PRICES", "1000000000asteem")
+	external, err := externalPrices(logger)
+	if err != nil {
+		return err
+	}
 	var priceSource relayer.PriceSource
 	if gasPrices != "" {
-		// ORACLE_PRICE_SOURCE picks which external client prices
-		// STEEM/USD_External + SBD/USD_External — "cmc" (default, for
-		// existing operators whose .env predates this option) or
-		// "coingecko". Unlike CMC's key, CoinGecko's is optional: its
-		// public /simple/price endpoint works keyless, just at a lower
-		// rate limit.
-		var external relayer.ExternalPriceClient
-		switch source := strings.TrimSpace(envOr("ORACLE_PRICE_SOURCE", "cmc")); source {
-		case "cmc":
-			if cmcKey := strings.TrimSpace(os.Getenv("ORACLE_CMC_API_KEY")); cmcKey != "" {
-				external = relayer.NewCMCClient(cmcKey, strings.TrimSpace(os.Getenv("ORACLE_CMC_BASE_URL")))
-			} else {
-				logger.Info("price feeder: ORACLE_CMC_API_KEY not set, STEEM/USD_External and SBD/USD_External will be skipped")
-			}
-		case "coingecko":
-			cgKey := strings.TrimSpace(os.Getenv("ORACLE_COINGECKO_API_KEY"))
-			if cgKey == "" {
-				logger.Info("price feeder: ORACLE_COINGECKO_API_KEY not set, using CoinGecko's public rate limit")
-			}
-			external = relayer.NewCoinGeckoClient(cgKey, strings.TrimSpace(os.Getenv("ORACLE_COINGECKO_BASE_URL")))
-		default:
-			return fmt.Errorf("unknown ORACLE_PRICE_SOURCE %q: must be \"cmc\" or \"coingecko\"", source)
-		}
 		priceSource = relayer.CompositePriceSource{
 			External: external,
 			Steem:    relayer.NewSteemClient(steemRPC),
@@ -217,11 +198,37 @@ func run(logger log.Logger) error {
 	}
 
 	// The bridge to BNB Chain (opt-in), likewise; see evmbridge.go.
-	if err := startBridge(ctx, logger, stateDir); err != nil {
+	if err := startBridge(ctx, logger, stateDir, external); err != nil {
 		return err
 	}
 
 	return relayer.Run(ctx, logger, clientCtx, nodeRPC, cfg, stateDir, priceSource, gasPrices)
+}
+
+// externalPrices is the site that knows USD prices, or nil if there's no key for it.
+func externalPrices(logger log.Logger) (relayer.ExternalPriceClient, error) {
+	// ORACLE_PRICE_SOURCE picks which external client prices
+	// STEEM/USD_External + SBD/USD_External — "cmc" (default, for
+	// existing operators whose .env predates this option) or
+	// "coingecko". Unlike CMC's key, CoinGecko's is optional: its
+	// public /simple/price endpoint works keyless, just at a lower
+	// rate limit.
+	switch source := strings.TrimSpace(envOr("ORACLE_PRICE_SOURCE", "cmc")); source {
+	case "cmc":
+		if cmcKey := strings.TrimSpace(os.Getenv("ORACLE_CMC_API_KEY")); cmcKey != "" {
+			return relayer.NewCMCClient(cmcKey, strings.TrimSpace(os.Getenv("ORACLE_CMC_BASE_URL"))), nil
+		}
+		logger.Info("price feeder: ORACLE_CMC_API_KEY not set, STEEM/USD_External and SBD/USD_External will be skipped")
+		return nil, nil
+	case "coingecko":
+		cgKey := strings.TrimSpace(os.Getenv("ORACLE_COINGECKO_API_KEY"))
+		if cgKey == "" {
+			logger.Info("price feeder: ORACLE_COINGECKO_API_KEY not set, using CoinGecko's public rate limit")
+		}
+		return relayer.NewCoinGeckoClient(cgKey, strings.TrimSpace(os.Getenv("ORACLE_COINGECKO_BASE_URL"))), nil
+	default:
+		return nil, fmt.Errorf("unknown ORACLE_PRICE_SOURCE %q: must be \"cmc\" or \"coingecko\"", source)
+	}
 }
 
 // newClientContext assembles a client.Context with the full SteemVM codec via

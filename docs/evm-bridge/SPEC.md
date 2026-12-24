@@ -1,8 +1,8 @@
 # SteemVM EVM Bridge: Specification
 
-**Status:** Draft 4, 24 December 2026. It has the fixes for the internal audit and describes the code on branch `release/v0.0.9a`:
+**Status:** Draft 5, 24 December 2026. It has the fixes for the internal audit and the bridge fee, and describes the code on branch `release/v0.0.9a`:
 contracts in `contracts/evm-bridge/` (a submodule: <https://github.com/blazeapps007/evm-bridge>), the Go oracle in `oracle/go/evmbridge/`.
-Internal audit on 23 December 2026 (in the contracts repository, `audits/`), with the state of each fix in `FIXES.md` there. No independent audit. Not on mainnet.
+Internal audit on 23 December 2026 (in the contracts repository, `audits/`), with the state of each fix in `FIXES.md` there. The fee contract (§4.1) was written after that audit. No independent audit. Not on mainnet.
 **Phase 1 (`v0.0.9a`):** STEEM, SBD and SHERPA between SteemVM and BNB Chain (56), with contracts on the running v0.0.9 chain.
 Validators can list more tokens from either chain by vote.
 **Phase 2 (`v0.0.9b`):** the SteemVM side moves into the chain, with slashing.
@@ -15,10 +15,12 @@ Validators can list more tokens from either chain by vote.
   SBD and SHERPA are locked on SteemVM and become `wSTEEM`, `wSBD` and `wSHERPA` on BNB Chain. Returning them burns them and
   releases the original.
 - **Only listed tokens** can cross. The list starts with those three, and only a validator vote (7500) changes it.
-- **Validators sign, relayers deliver.** Every signature is stored on SteemVM.
+- **Validators sign, messengers deliver.** Every signature is stored on SteemVM.
 - Validator weights follow stake. They sum to 10000, and **7500** is needed for everything except pausing (**6700**).
 - **No owner keys, no guardians, no proxies.** Settings change by validator vote.
-- Relayers are validators that switched relaying on. They are listed in the contracts and earn STEEM fees.
+- Messengers (called relayers in earlier drafts) are validators that switched that on. They carry signed messages from SteemVM to BNB Chain.
+  They are listed in the contracts and earn fees.
+- **Coming to SteemVM is free** and needs no messenger: validators see it on BNB themselves. **Going to BNB costs 0.10%** of the amount, plus STEEM for the gas (§4.1).
 - **There is no slashing in phase 1.** Users trust that validators with 7500 weight don't collude and don't lose their keys,
   as with svm.bank. Limits bound the damage (§9).
 
@@ -29,10 +31,11 @@ fee on transfers.
 
 | Chain | Contract | Job | Code size |
 |---|---|---|---|
-| SteemVM | `SvmBridgeCustody` | Holds locked STEEM, SBD, SHERPA, later tokens and relay fees, and counts withdrawals. Mints and burns wrapped tokens from BNB. Enforces each cap and daily limit itself. Obeys one controller | 6.0 KB |
-| SteemVM | `SvmBridgeHub` | Transfers, signatures, confirmations, relayers. The controller in phase 1. Holds no funds | 21.1 KB |
+| SteemVM | `SvmBridgeCustody` | Holds locked STEEM, SBD, SHERPA, later tokens and all fees, and counts withdrawals. Mints and burns wrapped tokens from BNB. Enforces each cap and daily limit itself. Obeys one controller | 6.3 KB |
+| SteemVM | `SvmBridgeHub` | Transfers, signatures, confirmations, messengers. The controller in phase 1. Holds no funds | 21.6 KB |
+| SteemVM | `SvmBridgeFees` | What sending costs, and who is owed what. Deployed just before the hub. Holds no funds | 5.4 KB |
 | SteemVM | `SvmBridgeVotes` | What was proposed, and which votes still count. Created by the hub | 6.6 KB |
-| SteemVM | `SvmBridgeTokens` | The token list. Deployed between custody and the hub | 11.7 KB |
+| SteemVM | `SvmBridgeTokens` | The token list. Deployed right after custody | 11.7 KB |
 | SteemVM | `SvmBridgeSets` | Bridge keys and validator sets, computed from the staking precompile `0x…0800`. Created by the hub | 10.9 KB |
 | SteemVM | `SvmBridgeRpcs` | The shared list of BNB RPC addresses. Created by the hub | 3.2 KB |
 | BNB | `BridgeMinter` | Checks signatures, mints and burns. Holds no funds | 23.7 KB |
@@ -41,6 +44,7 @@ fee on transfers.
 
 `SvmBridgeVotes`, `SvmBridgeSets`, `SvmBridgeRpcs` and `SvmBridgeTokens` are separate only because one contract may not exceed 24 KB (24,576 bytes).
 Only the hub can change them, apart from proposing a vote, registering a bridge key and describing a token.
+In `SvmBridgeFees`, accounts also choose where their own fees go, and validators report what a delivery costs.
 
 Only the x/gov module address (`0x7b5Fe22B5446f7C62Ea27B8BD71CeF94e03f3dF2`, which has no private key) can change custody's
 controller or retire the hub, so either takes a chain upgrade.
@@ -53,24 +57,25 @@ Anything not listed doesn't exist: no admin withdrawal, no arbitrary call, no `d
 
 | Function | Who | Notes |
 |---|---|---|
-| `bridgeOut(asset, to, amount, relayFee)` | Anyone | Asset 0 = STEEM, 1 = SBD, 2 = SHERPA. The fee is always STEEM. For other tokens from SteemVM, first approve the **custody** contract. Wrapped ones are burned and need no approval |
-| `raiseRelayFee(id)` | Anyone | Adds the STEEM sent to a waiting transfer's fee |
+| `bridgeOut(asset, to, amount, messengerFee)` | Anyone | Asset 0 = STEEM, 1 = SBD, 2 = SHERPA. The bridge fee comes off `amount`. The messenger fee is always STEEM, sent with the call, and must be at least the current one. For other tokens from SteemVM, first approve the **custody** contract. Wrapped ones are burned and need no approval |
+| `raiseMessengerFee(id)` | Anyone | Adds the STEEM sent to a waiting transfer's fee |
 | `fundRewards()` | Anyone | Pays for set updates and settings |
 | `payOut(minter, number)` | A validator, or the recipient as a backup | Pays a finalized return, once |
 | `start()` | A registered validator, once | Needs 90% of stake registered |
 | `signWithdrawals`, `signSet` | A validator (active or pending set) | Stores signatures |
 | `signAction(number, sig)` | A validator | Votes for a proposal. The same signature is the proof on BNB |
-| `applyVote(number)` | A validator or listed relayer | Puts a passed vote into effect on SteemVM |
+| `applyVote(number)` | A validator or listed messenger | Puts a passed vote into effect on SteemVM |
 | `describeRpc(provider, url)` | A validator | Records an address so it can be voted on |
 | `confirmReturns`, `confirmDeliveries`, `confirmActions`, `confirmSetUpdate` | A validator | Reports what happened on BNB |
-| `startSetUpdate()` | A listed relayer; any validator after twice the interval | Weights come from live stake; nobody can supply numbers. Works while paused |
-| `registerRelayer(minFee)`, `leaveRelayer()` | A validator, for its own operator address | |
-| `setPayee(payee)` | The operator address itself | Where the relayer's fees go. A bridge key can't change it |
-| `dropRelayer(relayer)` | A validator | Only if that relayer's validator is jailed or not bonded |
-| `claimFees(relayer)` | The relayer, its bridge key or its payee | Paid to the payee |
+| `startSetUpdate()` | A listed messenger; any validator after twice the interval | Weights come from live stake; nobody can supply numbers. Works while paused |
+| `registerMessenger()`, `leaveMessenger()` | A validator, for its own operator address | |
+| `dropMessenger(messenger)` | A validator | Only if that messenger's validator is jailed or not bonded |
+| `claimFees(account, asset)` | A validator, the account itself or its payee | Always paid to the account's payee |
 | `retire()` | Gov address | Phase 2 |
 
 **`SvmBridgeVotes`:** `propose(kind, target, value)` (a validator); the rest is for the hub only.
+**`SvmBridgeFees`:** `reportFee(fee)` (a validator); `setPayee(payee)` (anyone, for their own fees only; a validator uses its operator key, so a stolen bridge key can't redirect them);
+`setTreasury(next)` (only the treasury itself); the rest is for the hub only. `quote(amount)` tells an app what arrives and what it costs.
 **`SvmBridgeSets`:** `registerBridgeKey(operator, v, r, s)`, sent by the bridge key with the operator's signature.
 **`SvmBridgeTokens`:** `describe(token)` (a validator: records a token so it can be voted on); `list`, `setOpen`, `setMinAmount` (hub only).
 **`SvmBridgeCustody`:** `addAsset`, `lock`, `release`, `addFees`, `payFee`, `setCap`, `setDailyLimit`, `cancelRaises` (controller only);
@@ -82,12 +87,12 @@ Anything not listed doesn't exist: no admin withdrawal, no arbitrary call, no `d
 |---|---|---|
 | `returnTokens(asset, amount, svmRecipient)` | **Anyone.** Burns the caller's own wrapped tokens | — |
 | `depositTokens(asset, amount, svmRecipient)` | **Anyone.** Locks the caller's own tokens; only for tokens whose home is BNB. First approve the **vault** | — |
-| `deliver`, `updateValidatorSet`, `addToken`, `queueSetting`, `migrate` | A listed relayer | 7500 |
-| `addRelayer`, `removeRelayer` | A listed relayer, or the relayer it's about | 7500 |
-| `pause` | A listed relayer, or any key in the current validator set | 6700 |
-| `unpause` | A listed relayer | 7500 after the wait, or 9000 at once |
-| `applySetting(nonce)`, `applySet()` | A listed relayer | Already signed; only after their wait |
-| `adopt()` | The contract this one replaces | Last step of a migration: takes over tokens, limits, today's net flow, vault, validator set, relayers and pause |
+| `deliver`, `updateValidatorSet`, `addToken`, `queueSetting`, `migrate` | A listed messenger | 7500 |
+| `addMessenger`, `removeMessenger` | A listed messenger, or the messenger it's about | 7500 |
+| `pause` | A listed messenger, or any key in the current validator set | 6700 |
+| `unpause` | A listed messenger | 7500 after the wait, or 9000 at once |
+| `applySetting(nonce)`, `applySet()` | A listed messenger | Already signed; only after their wait |
+| `adopt()` | The contract this one replaces | Last step of a migration: takes over tokens, limits, today's net flow, vault, validator set, messengers and pause |
 
 **`BridgeVault`:** `lock`, `release`, `createWrapped`, `setController` (`BridgeMinter` only).
 
@@ -105,13 +110,13 @@ name or an address, so a fake token with the same name can't get in.
 | SteemVM | `SvmBridgeCustody` | BNB | `bridgeOut` | `returnTokens` |
 | BNB | `BridgeVault` | SteemVM | `depositTokens` | `bridgeOut` |
 
-Both kinds use the same messages, confirmations, relayers and limits.
+Both kinds use the same messages, confirmations, messengers and limits.
 
 **Adding a token**
 1. A validator runs `bridge add-token <chain id> <address> <cap> <daily limit> <minimum>`. Its oracle reads name, symbol and decimals from
    the real contract (its own node for SteemVM, two providers for BNB), records the description and votes for its hash.
 2. Others run `bridge approve <number>`. The command reads the contract again and refuses to vote if anything differs.
-3. At 7500, a relayer carries it to BNB. `addToken` checks the hash against the signatures and, for a token from BNB, its decimals. For a
+3. At 7500, a messenger carries it to BNB. `addToken` checks the hash against the signatures and, for a token from BNB, its decimals. For a
    token from SteemVM the vault creates the wrapped token.
 4. Oracles confirm it, after checking that BNB uses the address SteemVM worked out itself (CREATE2, with the token's number as
    salt). The hub then lists it, and transfers open on both chains with the token's own limits.
@@ -142,11 +147,11 @@ that delivers less than was sent.
 
 Needed when a validator joins or leaves, or a weight moves more than 50 points; at most once a day.
 
-1. A relayer calls `startSetUpdate`. The hub computes the new set.
+1. A messenger calls `startSetUpdate`. The hub computes the new set.
 2. Oracles compute the weights from stake at that block and sign if none differs by more than 50 points: stake can move within the same
    block. The **current** set must sign with 7500.
-3. A relayer calls `updateValidatorSet` on BNB. The set **waits 6 hours** there (suggested value). A pause deletes a waiting set.
-4. A relayer calls `applySet`, and the one that carried the set earns the reward.
+3. A messenger calls `updateValidatorSet` on BNB. The set **waits 6 hours** there (suggested value). A pause deletes a waiting set.
+4. A messenger calls `applySet`, and the one that carried the set earns the reward.
 5. Oracles confirm it once final. Either the old or the new set can confirm, so a handover can't get stuck when over 25% left, but only a
    set the old one signed with 7500.
 
@@ -157,17 +162,39 @@ Set updates **work while paused**, so stolen bridge keys can be replaced: regist
 
 ## 4. SteemVM to BNB
 
-1. The user calls `bridgeOut`. Custody locks the amount (or burns a wrapped token) and gives it an id. The id counter lives in custody and never resets.
+1. The user calls `bridgeOut`, one transaction with both fees. Custody locks the amount (or burns a wrapped token) and gives it an id. The id counter lives in custody and never resets.
 2. Oracles read the request **from their own node**, compute the digest themselves and store signatures.
-3. At 7500, relayers take turns (§7). One calls `deliver`; the contract mints to the user (or
+3. At 7500, messengers take turns (§7). One calls `deliver`; the contract mints to the user (or
    releases from the vault).
-4. Oracles confirm the delivery once BNB has finalized it. The relay fee is credited to the relayer.
+4. Oracles confirm the delivery once BNB has finalized it. Only then are the fees booked.
 
 There is **no refund or cancel**: a signature never expires, so a refunded transfer could be paid twice. A transfer over a limit
 waits. The user can raise the fee.
 
 Lowering a daily limit below a transfer that is already on its way holds that transfer until the limit is raised again. `bridge set-daily-limit`
 counts such transfers and warns first.
+
+### 4.1 Fees
+
+| Fee | How much | Paid in | Who gets it |
+|---|---|---|---|
+| **Bridge fee** | 0.10% of the amount | The token itself, taken off the amount: 100 SBD sent, 99.9 arrives | 25% treasury, 25% validators by weight, 50% the messenger that delivers |
+| **Messenger fee** | The gas for a delivery on BNB, plus 10% | STEEM, on top, in the same transaction | The messenger that delivers |
+
+Example for 1,000 STEEM: 999 wSTEEM arrive. Of the 1 STEEM fee, the treasury gets 0.25, the validators share 0.25 and the messenger gets 0.5, plus the messenger fee.
+
+- **Coming from BNB is free.** The user pays only BNB's own gas.
+- **The messenger fee follows the gas price.** Every oracle works out what a delivery costs: gas × BNB's gas price × STEEM per BNB, plus 10%. It reports that
+  on SteemVM when it has moved by more than 10%, or after 12 hours. The fee is the **middle report by weight**, so nobody with less than half the reporting weight can move it far.
+  Reports count for one day, and the fee changes only while validators with 6700 weight have reported; otherwise the last one stays.
+- **A transfer that pays less is refused** (`FeeTooLow`). An app should read `quote(amount)` and add a little, in case the fee rises before the transaction lands.
+  This also ends free transfers that fill a cap.
+- **Payment is automatic.** Each oracle collects its own validator's fees (STEEM once an hour from 0.1 on, other tokens once a day), and they take turns collecting the treasury's.
+  Anything can also be claimed by hand.
+- **The validators' part goes to their operator addresses,** by weight in the current set, not to their delegators. `ORACLE_BRIDGE_PAYEE` names another address.
+- **The bridge fee changes** only by vote (7500, then 48 hours) and can never be over 1%. The shares are fixed in the contract.
+- **The treasury** is `0x3d99EEeC9AdffE404d99369507F760291Ff4Aa7B`. Only that address can name its successor.
+- The rewards for set updates and settings (1 STEEM suggested) come from a separate pool that somebody has to fund with `fundRewards`.
 
 ## 5. BNB to SteemVM
 
@@ -203,11 +230,12 @@ and unpausing are always possible.
 | 2 | Unpause (`value` = nonce of the latest pause it lifts) | 48 h after the pause, or at once with 9000 | Same |
 | 3, 4 | Cap, daily limit (`target` = asset) | Lower: at once. Raise: 48 h | Same |
 | 5 | Minimum transfer | At once | At once |
-| 6, 7 | Add, remove relayer | When confirmed on BNB | At once |
+| 6, 7 | Add, remove messenger | When confirmed on BNB | At once |
 | 8 | Migrate to a new `BridgeMinter` | When confirmed | 7 days; works while paused. Voting for the contract in use cancels a waiting one |
 | 9 | Add a token (`value` = hash of its description) | When confirmed on BNB | At once; not while paused |
 | 10 | Close or reopen a token | At once | At once |
-| 20, 21 | Relayer's minimum balance, relay reward | 48 h | — |
+| 20, 21 | Messenger's minimum balance, messenger reward | 48 h | — |
+| 24 | Bridge fee (`value` in parts of 10000, at most 100) | 48 h | — |
 | 22, 23 | Add, remove an RPC address | 48 h; at once | — |
 
 - A raise goes first to the chain that pays out, so nothing is locked for a transfer it would refuse: BNB for tokens from SteemVM,
@@ -216,26 +244,26 @@ and unpausing are always possible.
   latest pause, `bridge unpause` reads it there.
 - An old signed action can't undo a newer one: per subject, only higher nonces count.
 - A migration works only to a contract deployed to replace this one, with the same hub, custody and chain.
-- **Oracles approve only relayers joining and leaving on their own.** Everything else needs the operator's command.
+- **Oracles approve only messengers joining and leaving on their own.** Everything else needs the operator's command.
 
-## 7. Relayers
+## 7. Messengers
 
-Optional and off by default (`ORACLE_RELAYER_ENABLED`). A relayer is a validator using its own operator `0x` address, which needs
+Optional and off by default (`ORACLE_MESSENGER_ENABLED`). A messenger is a validator using its own operator `0x` address, which needs
 a little BNB.
 
 - **Joining:** the oracle registers on SteemVM; every other oracle checks that the validator is bonded and that two providers show the
-  minimum balance (0.005 BNB); at 7500 a listed relayer carries it to BNB. If none does within 10 minutes, or the list is empty, the new
-  relayer carries its own. Relayer changes earn no reward.
-- **Turns:** for each item, the listed relayers that accept its fee and hold enough BNB are ordered by
-  `keccak256(item, address)`. Each turn lasts 20 seconds (60 on Sepolia) and turns repeat, so only one relayer may send at any moment. A pause has no turns: every relayer sends it at once. If no relayer can,
+  minimum balance (0.005 BNB); at 7500 a listed messenger carries it to BNB. If none does within 10 minutes, or the list is empty, the new
+  messenger carries its own. Messenger changes earn no reward.
+- **Turns:** for each item, the listed messengers that hold enough BNB are ordered by
+  `keccak256(item, address)`. Each turn lasts 20 seconds (60 on Sepolia) and turns repeat, so only one messenger may send at any moment. A pause has no turns: every messenger sends it at once. If no messenger can,
   any validator in BNB's current set may, from its bridge key; the oracle then moves the gas money there from the operator address.
-- **Stand-down:** before sending, the relayer asks two providers. A delivery in any block, final or not, stops everyone else. One provider alone can't stop a pause. If that
-  block is dropped, the same relayer goes first again.
+- **Stand-down:** before sending, the messenger asks two providers. A delivery in any block, final or not, stops everyone else. One provider alone can't stop a pause. If that
+  block is dropped, the same messenger goes first again.
 - **Safety:** it simulates every transaction, raises the gas price on the same nonce when it isn't mined, and stops at
-  `ORACLE_RELAYER_MAX_BNB_PER_DAY`. It never affects price votes, Steem attestations or bridge signing.
-- **Leaving:** switch it off. A relayer may carry its own removal. One whose validator has been jailed or unbonded for an hour is removed.
-- **Removed by thieves:** a relayer that BNB no longer lists, while SteemVM does, leaves and joins again by itself.
-- Users can't deliver their own transfer. If every relayer stops, transfers out wait until one returns.
+  `ORACLE_MESSENGER_MAX_BNB_PER_DAY`. It never affects price votes, Steem attestations or bridge signing.
+- **Leaving:** switch it off. A messenger may carry its own removal. One whose validator has been jailed or unbonded for an hour is removed.
+- **Removed by thieves:** a messenger that BNB no longer lists, while SteemVM does, leaves and joins again by itself.
+- Users can't deliver their own transfer. If every messenger stops, transfers out wait until one returns.
 
 ## 8. Reading BNB
 
@@ -266,7 +294,8 @@ a little BNB.
 | One validator floods the votes | Ten proposals, then one every 2.4 hours; pauses still work |
 | Validators with 7500 weight collude, or their servers are taken over | Not stopped. Only the limits, and a chain upgrade for what's locked on SteemVM |
 | Validators above 33% refuse to pause | The pause fails |
-| Someone fills a cap with transfers that pay no fee | Possible, but it needs funds for the whole cap. Relayers needn't carry them |
+| Someone fills a cap with transfers | Possible, but it needs funds for the whole cap, and every transfer pays both fees |
+| One provider or validator reports a wild gas price | Hardly moves the messenger fee: the middle report counts |
 | A signature is replayed | Refused: ids and nonces work once, and signatures are bound to one chain and contract |
 
 ## 10. Signatures (EIP-712)
@@ -290,21 +319,22 @@ uint256 cap, uint256 dailyLimit, uint256 minAmount`; its action's `target` is th
 ## 11. Oracle settings and commands
 
 Settings are in `oracle/.env.example`. The oracle needs its own node's **EVM JSON-RPC** (`[json-rpc] enable = true` in `app.toml`;
-it's off in the template). Its bridge key needs about 1 STEEM for gas: a report costs well under 0.001 STEEM.
+it's off in the template). Its bridge key needs about 1 STEEM for gas: a report costs well under 0.001 STEEM. For the messenger
+fee it asks the oracle's price source (`ORACLE_PRICE_SOURCE`) for BNB. Without one, the validator doesn't report that fee; everything else works.
 
 `steem-oracle-go bridge <command>`: `status`, `address`, `start`, `actions`, `approve`, `pause`, `unpause`, `tokens`,
-`add-token`, `close-token`, `open-token`, `set-cap`, `set-daily-limit`, `set-min`, `set-relayer-balance`, `set-relay-reward`, `add-rpc`, `remove-rpc`, `migrate`, `clear-alarm`. `run` starts the
+`add-token`, `close-token`, `open-token`, `set-cap`, `set-daily-limit`, `set-min`, `set-messenger-balance`, `set-messenger-reward`, `set-bridge-fee`, `add-rpc`, `remove-rpc`, `migrate`, `clear-alarm`. `run` starts the
 bridge without the Steem oracle, for testnets.
 
 ## 12. Deployment
 
 `contracts/evm-bridge/tool` does this for testnets. The deployer keeps no rights.
 
-1. Work out the addresses from the deployer's nonces: custody, token list, hub, `BridgeMinter`, its vault, and the tokens the vault creates.
-2. Deploy custody, the token list and the hub, which creates its helpers, on SteemVM. The token list refuses to deploy unless custody has the same tokens and limits.
+1. Work out the addresses from the deployer's nonces: custody, token list, fee contract, hub, `BridgeMinter`, its vault, and the tokens the vault creates.
+2. Deploy custody, the token list, the fee contract and the hub, which creates its helpers, on SteemVM. The token list refuses to deploy unless custody has the same tokens and limits.
 3. Validators switch the bridge on; their oracles register keys. At 90% of stake, one validator calls `start`.
 4. Deploy `BridgeMinter` with exactly that set and the same tokens. The deployer must not send anything else on BNB before this.
-5. Relayers join, someone funds the rewards, and everyone checks source, set and settings before the first transfer.
+5. Messengers join, someone funds the rewards, and everyone checks source, set and settings before the first transfer.
 
 ## 13. Phase 2: `v0.0.9b`
 
@@ -327,7 +357,6 @@ The contracts are a submodule, so fetch them first: `git submodule update --init
 ## 15. Open decisions
 
 1. **Audit** before mainnet: promised in the published plan.
-2. **Launch limits** for STEEM, SBD and SHERPA, and who funds the relay rewards.
-3. **Bridge fee:** none in phase 1 is suggested, because contracts can't pay stakers.
-4. **Python and JS validators:** wait for their clients, or run the Go client.
-5. **Trading liquidity** on BNB Chain.
+2. **Launch limits** for STEEM, SBD and SHERPA, and who funds the messenger rewards.
+3. **Python and JS validators:** wait for their clients, or run the Go client.
+4. **Trading liquidity** on BNB Chain.

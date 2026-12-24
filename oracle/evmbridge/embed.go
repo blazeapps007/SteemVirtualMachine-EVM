@@ -9,6 +9,8 @@ var (
 	HubABI []byte
 	//go:embed abi/Votes.json
 	VotesABI []byte
+	//go:embed abi/Fees.json
+	FeesABI []byte
 	//go:embed abi/Sets.json
 	SetsABI []byte
 	//go:embed abi/Rpcs.json

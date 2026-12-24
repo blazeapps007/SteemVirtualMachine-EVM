@@ -31,17 +31,19 @@ type Config struct {
 	RPCs        []RPC  // the operator's own BNB RPCs; empty = the shared list on the hub
 	RPCChainID  uint64 // the chain those RPCs are for
 
-	Relayer        bool
-	RelayerMinFee  *big.Int
-	RelayerPayee   common.Address
-	RelayerMaxCost *big.Int // most BNB to spend per day, in wei
+	// CoinPrice tells how much STEEM one gas coin of the other chain is worth.
+	CoinPrice func() (float64, error)
+	Payee     common.Address // who gets this validator's fees; zero = the operator address
+
+	Messenger        bool
+	MessengerMaxCost *big.Int // most BNB to spend per day, in wei
 
 	Interval       time.Duration // pass over SteemVM
 	RemoteInterval time.Duration // pass over BNB
-	Turn           time.Duration // how long a relayer or payer has before the next one may act
+	Turn           time.Duration // how long a messenger or payer has before the next one may act
 }
 
-// DefaultTurn is how long one relayer's turn lasts on each chain. It must be the
+// DefaultTurn is how long one messenger's turn lasts on each chain. It must be the
 // same on every oracle.
 func DefaultTurn(chainID uint64) time.Duration {
 	if chainID == 11155111 { // Sepolia: 12-second blocks
@@ -89,8 +91,8 @@ type Runner struct {
 	suspects   suspicions
 	lost       map[string]int // payouts that failed on chain
 
-	relayMu sync.Mutex
-	relay   relayView
+	messengerMu sync.Mutex
+	shared      messengerView
 }
 
 // track follows one BNB contract. After a migration the old one is still read,
@@ -148,17 +150,19 @@ func New(ctx context.Context, cfg Config, log Logger) (*Runner, error) {
 // Run works until ctx ends. Every failure is logged and retried.
 func (r *Runner) Run(ctx context.Context) error {
 	r.log.Info("bridge started", "hub", r.hub.Addr, "remote_chain", r.hub.RemoteChainID,
-		"operator", r.operator, "bridge_key", r.hub.Self, "relayer", r.cfg.Relayer)
+		"operator", r.operator, "bridge_key", r.hub.Self, "messenger", r.cfg.Messenger)
 	if a := r.store.alarm(); a != "" {
 		r.log.Error("bridge alarm is set: not signing anything. Clear it with `bridge clear-alarm` once it's understood", "alarm", a)
 	}
 	var wg sync.WaitGroup
 	defer wg.Wait()
-	wg.Add(1)
-	go func() {
-		defer wg.Done()
-		r.runRelayer(ctx)
-	}()
+	for _, loop := range []func(context.Context){r.runMessenger, r.runFees} {
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			loop(ctx)
+		}()
+	}
 	var rpcAt, remoteAt time.Time
 	for {
 		if time.Since(rpcAt) > time.Hour || len(r.remote.Names()) == 0 {
@@ -470,36 +474,36 @@ func (r *Runner) readActions(ctx context.Context) error {
 
 func unix(t uint64) time.Time { return time.Unix(int64(t), 0) } //nolint:gosec // block times fit
 
-// signActions approves relayers joining and leaving. Everything else (tokens,
+// signActions approves messengers joining and leaving. Everything else (tokens,
 // limits, RPC addresses, unpausing, migration) needs the operator's command.
 func (r *Runner) signActions(ctx context.Context) error {
 	for _, n := range sortedKeys(r.openActions) {
 		a := r.openActions[n]
 		key := fmt.Sprintf("action %s %d", r.view.Minter, n)
-		if a.Carried || (a.Kind != KindAddRelayer && a.Kind != KindRemoveRelayer) || !r.todo(key) {
+		if a.Carried || (a.Kind != KindAddMessenger && a.Kind != KindRemoveMessenger) || !r.todo(key) {
 			continue
 		}
 		if a.PassedAt != 0 && time.Since(unix(a.PassedAt)) < selfCarryAfter {
 			continue // enough signatures, unless BNB still holds another set and nobody could carry it
 		}
-		if err := r.checkRelayerAction(ctx, n, a); err != nil {
+		if err := r.checkMessengerAction(ctx, n, a); err != nil {
 			r.fail(key, 30*time.Second)
 			r.logEvery(key, 10*time.Minute, fmt.Sprintf("bridge: not approving action %d (%s %s) yet", n, KindName(a.Kind), a.Target), err)
 			continue
 		}
-		if err := r.report(key, r.signAction(ctx, n, a), "bridge: approved", "action", n, "kind", KindName(a.Kind), "relayer", a.Target); err != nil {
+		if err := r.report(key, r.signAction(ctx, n, a), "bridge: approved", "action", n, "kind", KindName(a.Kind), "messenger", a.Target); err != nil {
 			return err
 		}
 	}
 	return nil
 }
 
-func (r *Runner) checkRelayerAction(ctx context.Context, n uint64, a Action) error {
-	relayers, err := r.hub.Relayers(ctx)
+func (r *Runner) checkMessengerAction(ctx context.Context, n uint64, a Action) error {
+	messengers, err := r.hub.Messengers(ctx)
 	if err != nil {
 		return err
 	}
-	info := relayers[a.Target]
+	info := messengers[a.Target]
 	if info.OpenVote == nil || info.OpenVote.Uint64() != n {
 		return errors.New("a newer request replaced it")
 	}
@@ -507,13 +511,13 @@ func (r *Runner) checkRelayerAction(ctx context.Context, n uint64, a Action) err
 	if err != nil {
 		return err
 	}
-	if a.Kind == KindRemoveRelayer {
-		return nil // the hub only creates these for the relayer itself, or when it isn't bonded
+	if a.Kind == KindRemoveMessenger {
+		return nil // the hub only creates these for the messenger itself, or when it isn't bonded
 	}
 	if !bonded {
 		return errors.New("its validator is jailed or not bonded")
 	}
-	need, err := hubRead[*big.Int](ctx, r.hub, "relayerMinBalance")
+	need, err := hubRead[*big.Int](ctx, r.hub, "messengerMinBalance")
 	if err != nil {
 		return err
 	}
@@ -770,9 +774,9 @@ func (r *Runner) votePause(ctx context.Context) error {
 	if !r.view.member(r.hub.Self) {
 		return nil
 	}
-	r.relayMu.Lock()
-	b := r.relay.bnb
-	r.relayMu.Unlock()
+	r.messengerMu.Lock()
+	b := r.shared.bnb
+	r.messengerMu.Unlock()
 	strange := false
 	if b != nil {
 		var err error
@@ -889,7 +893,7 @@ func (r *Runner) confirmDeliveries(ctx context.Context) error {
 			if len(facts) == batchSize || !r.todo(key) {
 				continue
 			}
-			facts, keys = append(facts, CarriedFact{d.Id, d.Relayer}), append(keys, key)
+			facts, keys = append(facts, CarriedFact{d.Id, d.Messenger}), append(keys, key)
 		}
 		errs = append(errs, confirmBatch(ctx, r, 250_000, "confirmDeliveries", "bridge: confirmed deliveries on BNB", facts, keys))
 	}
@@ -926,7 +930,7 @@ func (r *Runner) confirmActions(ctx context.Context) error {
 			}
 			key := fmt.Sprintf("carried %d", n)
 			if r.todo(key) {
-				facts, keys = append(facts, CarriedFact{bigU(n), x.Relayer}), append(keys, key)
+				facts, keys = append(facts, CarriedFact{bigU(n), x.Messenger}), append(keys, key)
 			}
 		}
 	}

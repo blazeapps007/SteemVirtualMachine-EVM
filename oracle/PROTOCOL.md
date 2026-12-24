@@ -595,16 +595,19 @@ language must do exactly the same way:
 - **BNB records:** two different providers, finalized blocks, two requests each (finalized height first, then `snapshot`).
   On a contradiction ask a third and take the majority.
 - **Turns:** sort addresses by `keccak256(utf8(item) ‖ address)`. The turn number is `floor((now − start) / length) mod count`, and
-  only that relayer may send. `length` is 20 s (60 s on Sepolia). A pause has no turns: every relayer sends it at once. `address` is the relayer's operator address. In item names the
+  only that messenger may send. `length` is 20 s (60 s on Sepolia). A pause has no turns: every messenger sends it at once. `address` is the messenger's operator address. In item names the
   contract address is the EIP-55 string:
 
   | Item | Name | Start |
   |---|---|---|
   | Withdrawal | `deliver <minter> <id>` | when it first reached 7500 (`signaturesOf`) |
   | Validator set | `set <set hash>` | the same |
-  | Action | `action <minter> <nonce>` | `passedAt` |
-  | End of a wait on BNB | `apply <minter> <nonce>` | `readyAt` + 5 s |
+  | Action | `action <minter> <number>` | `passedAt` |
+  | End of a wait on BNB | `apply <minter> <number>`; for a validator set `apply set <set hash>` | `readyAt` + 5 s |
 
+- **Messenger fee:** every member of the active set calls `SvmBridgeFees.reportFee` when its own report is over 12 hours old or more than 10% off,
+  at most every 10 minutes: `gas × gasPrice × 1.15 × 1.10 × (STEEM per BNB)`, rounded up to 0.001 STEEM. `gas` is 265,000 + 1,000 per validator in the set
+  + 6,200 per signature needed to reach 7500, heaviest first. `gasPrice` is the lower answer of two providers. Without a BNB or STEEM price, report nothing.
 - **Alarm:** stop signing at once, remember it across restarts, and vote to pause (SPEC §9).
 - **After a set change** repeat every report that isn't final yet: the hub then recounts it against the new set.
 - State is in `evm_bridge_state.json` and the generated key in `evm_bridge_key` (both in `ORACLE_STATE_DIR`).

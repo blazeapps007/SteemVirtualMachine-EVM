@@ -16,10 +16,10 @@ var errDisagree = errors.New("RPC providers disagree")
 
 // carriedAction is what the BNB contract remembers of an action it accepted.
 type carriedAction struct {
-	Nonce   uint64
-	Relayer common.Address
-	Block   uint64
-	Hash    common.Hash
+	Nonce     uint64
+	Messenger common.Address
+	Block     uint64
+	Hash      common.Hash
 }
 
 // remoteState is one provider's view of the BNB contract.
@@ -80,7 +80,7 @@ type minterSnapshot struct {
 	Deliveries []Delivery
 	Actions    []struct {
 		Nonce       *big.Int
-		Relayer     common.Address
+		Messenger   common.Address
 		BlockNumber uint64
 		ActionHash  [32]byte
 	}
@@ -110,8 +110,8 @@ func readRemote(ctx context.Context, c *ethclient.Client, minter common.Address,
 	s.Assets = v.Assets
 	s.Returns, s.Deliveries = v.Returned, v.Deliveries
 	for _, x := range v.Actions {
-		if x.Relayer != (common.Address{}) {
-			s.Actions = append(s.Actions, carriedAction{x.Nonce.Uint64(), x.Relayer, x.BlockNumber, x.ActionHash})
+		if x.Messenger != (common.Address{}) {
+			s.Actions = append(s.Actions, carriedAction{x.Nonce.Uint64(), x.Messenger, x.BlockNumber, x.ActionHash})
 		}
 	}
 	return &s, nil

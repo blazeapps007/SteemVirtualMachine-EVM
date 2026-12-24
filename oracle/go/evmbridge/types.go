@@ -1,6 +1,6 @@
 // Package evmbridge is the oracle's side of the SteemVM ↔ BNB Chain bridge
 // (docs/evm-bridge/SPEC.md). It signs withdrawals and set updates, confirms
-// what happened on BNB, pays returns out, and, when switched on, relays signed
+// what happened on BNB, pays returns out, and, when switched on, carries signed
 // messages to BNB.
 //
 // It runs in its own goroutine with its own key and its own connection, so it
@@ -25,44 +25,45 @@ import (
 
 // Protocol constants; they mirror contracts/evm-bridge/src/lib/BridgeTypes.sol.
 const (
-	TotalWeight        = 10000
-	Threshold          = 7500
-	PauseThreshold     = 6700
-	FastUnpauseWeight  = 9000
-	WeightTolerance    = 50
-	AssetSTEEM         = uint32(0)
-	AssetSBD           = uint32(1)
-	AssetSHERPA        = uint32(2)
-	KindPause          = uint8(1)
-	KindUnpause        = uint8(2)
-	KindSetCap         = uint8(3)
-	KindSetDailyLimit  = uint8(4)
-	KindSetMinAmount   = uint8(5)
-	KindAddRelayer     = uint8(6)
-	KindRemoveRelayer  = uint8(7)
-	KindMigrate        = uint8(8)
-	KindAddToken       = uint8(9)
-	KindSetTokenOpen   = uint8(10)
-	KindRelayerBalance = uint8(20)
-	KindRelayReward    = uint8(21)
-	KindAddRPC         = uint8(22)
-	KindRemoveRPC      = uint8(23)
+	TotalWeight          = 10000
+	Threshold            = 7500
+	PauseThreshold       = 6700
+	FastUnpauseWeight    = 9000
+	WeightTolerance      = 50
+	AssetSTEEM           = uint32(0)
+	AssetSBD             = uint32(1)
+	AssetSHERPA          = uint32(2)
+	KindPause            = uint8(1)
+	KindUnpause          = uint8(2)
+	KindSetCap           = uint8(3)
+	KindSetDailyLimit    = uint8(4)
+	KindSetMinAmount     = uint8(5)
+	KindAddMessenger     = uint8(6)
+	KindRemoveMessenger  = uint8(7)
+	KindMigrate          = uint8(8)
+	KindAddToken         = uint8(9)
+	KindSetTokenOpen     = uint8(10)
+	KindMessengerBalance = uint8(20)
+	KindMessengerReward  = uint8(21)
+	KindAddRPC           = uint8(22)
+	KindRemoveRPC        = uint8(23)
+	KindSetBridgeFee     = uint8(24)
 )
 
-// Relayer states on the hub.
+// Messenger states on the hub.
 const (
-	relayerNone uint8 = iota
-	relayerPending
-	relayerListed
-	relayerLeaving
+	messengerNone uint8 = iota
+	messengerPending
+	messengerListed
+	messengerLeaving
 )
 
 var kindNames = map[uint8]string{
 	KindPause: "pause", KindUnpause: "unpause", KindSetCap: "set-cap", KindSetDailyLimit: "set-daily-limit",
-	KindSetMinAmount: "set-min-amount", KindAddRelayer: "add-relayer", KindRemoveRelayer: "remove-relayer",
+	KindSetMinAmount: "set-min-amount", KindAddMessenger: "add-messenger", KindRemoveMessenger: "remove-messenger",
 	KindAddToken: "add-token", KindSetTokenOpen: "set-token-open",
-	KindMigrate: "migrate", KindRelayerBalance: "set-relayer-min-balance", KindRelayReward: "set-relay-reward",
-	KindAddRPC: "add-rpc", KindRemoveRPC: "remove-rpc",
+	KindMigrate: "migrate", KindMessengerBalance: "set-messenger-min-balance", KindMessengerReward: "set-messenger-reward",
+	KindAddRPC: "add-rpc", KindRemoveRPC: "remove-rpc", KindSetBridgeFee: "set-bridge-fee",
 }
 
 // KindName is the readable name of an action kind.
@@ -120,9 +121,10 @@ type Withdrawal struct {
 	To        common.Address
 	CreatedAt uint64
 	Delivered bool
-	Relayer   common.Address
-	Amount    *big.Int
-	Fee       *big.Int
+	Messenger common.Address
+	Amount    *big.Int // what arrives
+	BridgeFee *big.Int // in the same token
+	Fee       *big.Int // STEEM for the messenger
 }
 
 type ReturnFact struct {
@@ -144,8 +146,8 @@ type ReturnState struct {
 }
 
 type CarriedFact struct {
-	Number  *big.Int
-	Relayer common.Address
+	Number    *big.Int
+	Messenger common.Address
 }
 
 type Action struct {
@@ -171,11 +173,8 @@ func (a Action) hash(n uint64) common.Hash {
 	return HashAction(bigU(a.nonce(n)), a.Kind, a.Target, a.Value)
 }
 
-type RelayerInfo struct {
+type MessengerInfo struct {
 	Status   uint8
-	Payee    common.Address // zero = the operator address
-	MinFee   *big.Int
-	Owed     *big.Int
 	LastVote *big.Int
 	OpenVote *big.Int
 }
@@ -230,7 +229,7 @@ type Delivery struct {
 	Id          *big.Int //nolint:revive,staticcheck // must match the ABI field name
 	Asset       uint32
 	To          common.Address
-	Relayer     common.Address
+	Messenger   common.Address
 	BlockNumber uint64
 	Amount      *big.Int
 }
@@ -254,6 +253,7 @@ func mustABI(b []byte) abi.ABI {
 var (
 	hubABI     = mustABI(shared.HubABI)
 	votesABI   = mustABI(shared.VotesABI)
+	feesABI    = mustABI(shared.FeesABI)
 	setsABI    = mustABI(shared.SetsABI)
 	rpcsABI    = mustABI(shared.RpcsABI)
 	tokensABI  = mustABI(shared.TokensABI)
@@ -261,7 +261,7 @@ var (
 	vaultABI   = mustABI(shared.VaultABI)
 	minterABI  = mustABI(shared.MinterABI)
 	tokenABI   = mustABI(shared.TokenABI)
-	allABIs    = []abi.ABI{hubABI, votesABI, setsABI, rpcsABI, tokensABI, custodyABI, vaultABI, minterABI, tokenABI}
+	allABIs    = []abi.ABI{hubABI, votesABI, feesABI, setsABI, rpcsABI, tokensABI, custodyABI, vaultABI, minterABI, tokenABI}
 )
 
 type caller interface {
@@ -349,6 +349,7 @@ func revertName(err error) (string, []byte) {
 // These are for tools that call the contracts.
 func HubABI() abi.ABI    { return hubABI }
 func VotesABI() abi.ABI  { return votesABI }
+func FeesABI() abi.ABI   { return feesABI }
 func TokensABI() abi.ABI { return tokensABI }
 func VaultABI() abi.ABI  { return vaultABI }
 func MinterABI() abi.ABI { return minterABI }

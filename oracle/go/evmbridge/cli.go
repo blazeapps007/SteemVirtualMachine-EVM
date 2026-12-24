@@ -37,8 +37,9 @@ const Usage = `usage: steem-oracle-go bridge <command>
   set-cap <token> <amount>         vote for a new supply cap
   set-daily-limit <token> <amount>
   set-min <token> <amount>         vote for a new minimum transfer
-  set-relayer-balance <amount>     vote for the gas coin a relayer must hold
-  set-relay-reward <amount>        vote for the STEEM paid per set update or setting
+  set-messenger-balance <amount>   vote for the gas coin a messenger must hold
+  set-messenger-reward <amount>    vote for the STEEM paid per set update or setting
+  set-bridge-fee <percent>         vote for the share of a transfer that is the bridge fee, like 0.10; at most 1
   add-rpc <provider> <url>         vote to add a shared RPC address
   remove-rpc <provider> <url>
   migrate <new minter address>     vote to replace the contract on the other chain; the current
@@ -199,7 +200,7 @@ func proposal(ctx context.Context, cfg Config, h *Hub, view *View, out io.Writer
 			zero.SetInt64(1)
 		}
 		return KindSetTokenOpen, assetTarget(id), zero, nil
-	case "set-relayer-balance", "set-relay-reward":
+	case "set-messenger-balance", "set-messenger-reward":
 		if err := want(1); err != nil {
 			return fail(err)
 		}
@@ -207,10 +208,19 @@ func proposal(ctx context.Context, cfg Config, h *Hub, view *View, out io.Writer
 		if err != nil {
 			return fail(err)
 		}
-		if cmd == "set-relayer-balance" {
-			return KindRelayerBalance, none, v, nil
+		if cmd == "set-messenger-balance" {
+			return KindMessengerBalance, none, v, nil
 		}
-		return KindRelayReward, none, v, nil
+		return KindMessengerReward, none, v, nil
+	case "set-bridge-fee":
+		if err := want(1); err != nil {
+			return fail(err)
+		}
+		v, err := parsePercent(args[0])
+		if err != nil {
+			return fail(err)
+		}
+		return KindSetBridgeFee, none, v, nil
 	case "add-rpc", "remove-rpc":
 		if err := want(2); err != nil {
 			return fail(err)
@@ -247,6 +257,18 @@ func proposal(ctx context.Context, cfg Config, h *Hub, view *View, out io.Writer
 		return KindMigrate, target, zero, nil
 	}
 	return fail(fmt.Errorf("unknown command %q\n\n%s", cmd, Usage))
+}
+
+// parsePercent reads a percentage as parts of 10000.
+func parsePercent(s string) (*big.Int, error) {
+	v, err := ParseUnitsOf(strings.TrimSuffix(s, "%"), 2)
+	if err != nil {
+		return nil, fmt.Errorf("%q is not a percentage with up to 2 decimals", s)
+	}
+	if v.Cmp(big.NewInt(100)) > 0 {
+		return nil, errors.New("the bridge fee can be 1% at most")
+	}
+	return v, nil
 }
 
 // checkMigration refuses a new BridgeMinter that wasn't deployed to replace the one
@@ -387,10 +409,12 @@ func describe(ctx context.Context, h *Hub, a Action) string {
 			return verb + a.Target.Hex()
 		}
 		return verb + t.Symbol
-	case KindAddRelayer, KindRemoveRelayer, KindMigrate:
+	case KindAddMessenger, KindRemoveMessenger, KindMigrate:
 		return name + " " + a.Target.Hex()
-	case KindRelayerBalance, KindRelayReward:
+	case KindMessengerBalance, KindMessengerReward:
 		return name + " " + Units(a.Value)
+	case KindSetBridgeFee:
+		return name + " " + UnitsOf(a.Value, 2) + "%"
 	case KindAddRPC, KindRemoveRPC:
 		if e, err := h.RPCByID(ctx, common.BigToHash(a.Value)); err == nil && e.Url != "" {
 			return fmt.Sprintf("%s %s %s", name, e.Provider, e.Url)
@@ -461,20 +485,25 @@ func status(ctx context.Context, cfg Config, h *Hub, out io.Writer) error {
 	for i, op := range v.Active.Operators {
 		fmt.Fprintf(out, "  %s  %5d  signs with %s\n", op, v.Active.Weights[i], v.Active.Signers[i])
 	}
-	relayers, err := h.Relayers(ctx)
+	messengers, err := h.Messengers(ctx)
 	if err != nil {
 		return err
 	}
-	list := make([]common.Address, 0, len(relayers))
-	for a := range relayers {
+	list := make([]common.Address, 0, len(messengers))
+	for a := range messengers {
 		list = append(list, a)
 	}
 	sort.Slice(list, func(i, j int) bool { return list[i].Cmp(list[j]) < 0 })
-	fmt.Fprintln(out, "relayers")
+	fmt.Fprintln(out, "messengers")
 	for _, a := range list {
-		i := relayers[a]
-		fmt.Fprintf(out, "  %s  %-7s  min fee %s, owed %s STEEM\n", a,
-			map[uint8]string{0: "left", 1: "pending", 2: "listed", 3: "leaving"}[i.Status], Units(i.MinFee), Units(i.Owed))
+		fmt.Fprintf(out, "  %s  %s\n", a, map[uint8]string{0: "left", 1: "pending", 2: "listed", 3: "leaving"}[messengers[a].Status])
+	}
+	tokens, err := h.Listed(ctx)
+	if err != nil {
+		return err
+	}
+	if err := feeStatus(ctx, cfg, h, tokens, out); err != nil {
+		return err
 	}
 
 	remote, err := openRemote(ctx, cfg, h)
@@ -496,10 +525,6 @@ func status(ctx context.Context, cfg Config, h *Hub, out io.Writer) error {
 		}
 		fmt.Fprintf(out, "  set %d takes effect there after %s%s\n", s.Next.Nonce, unix(s.Next.ReadyAt).UTC().Format(time.DateTime+" MST"), note)
 	}
-	tokens, err := h.Listed(ctx)
-	if err != nil {
-		return err
-	}
 	for _, id := range tokenIDs(tokens) {
 		t := tokens[id]
 		here, err := h.held(ctx, id, t)
@@ -516,6 +541,51 @@ func status(ctx context.Context, cfg Config, h *Hub, out io.Writer) error {
 		}
 		fmt.Fprintf(out, "  %-8s from %s: locked %s, minted %s%s\n", t.Info.Symbol, h.chainName(t.Info.ChainId),
 			UnitsOf(locked, t.Info.Decimals), UnitsOf(minted, t.Info.Decimals), closed(t))
+	}
+	return nil
+}
+
+// feeStatus prints what sending costs and who can collect what.
+func feeStatus(ctx context.Context, cfg Config, h *Hub, tokens map[uint32]TokenRow, out io.Writer) error {
+	var bps, fee, reward, pool *big.Int
+	for _, f := range []struct {
+		name string
+		to   **big.Int
+	}{{"bridgeFeeBps", &bps}, {"messengerFee", &fee}, {"messengerReward", &reward}, {"rewardPool", &pool}} {
+		var err error
+		if *f.to, err = feesRead[*big.Int](ctx, h, f.name); err != nil {
+			return err
+		}
+	}
+	fmt.Fprintf(out, "fees: %s%% of a transfer, and at least %s STEEM for the messenger\n", UnitsOf(bps, 2), Units(fee))
+	fmt.Fprintf(out, "  %s STEEM per set update or setting, from a pool of %s\n", Units(reward), Units(pool))
+	treasury, err := feesRead[common.Address](ctx, h, "treasury")
+	if err != nil {
+		return err
+	}
+	ids := tokenIDs(tokens)
+	for _, a := range []struct {
+		name string
+		addr common.Address
+	}{{"this validator", crypto.PubkeyToAddress(cfg.OperatorKey.PublicKey)}, {"treasury", treasury}} {
+		payee, err := feesRead[common.Address](ctx, h, "payeeOf", a.addr)
+		if err != nil {
+			return err
+		}
+		amounts, err := h.Claimable(ctx, a.addr, ids)
+		if err != nil {
+			return err
+		}
+		var parts []string
+		for _, id := range ids {
+			if amounts[id].Sign() > 0 {
+				parts = append(parts, UnitsOf(amounts[id], tokens[id].Info.Decimals)+" "+tokens[id].Info.Symbol)
+			}
+		}
+		if len(parts) == 0 {
+			parts = []string{"nothing"}
+		}
+		fmt.Fprintf(out, "  %s, paid to %s, can collect: %s\n", a.name, payee, strings.Join(parts, ", "))
 	}
 	return nil
 }

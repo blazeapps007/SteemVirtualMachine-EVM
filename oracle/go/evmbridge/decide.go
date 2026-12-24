@@ -47,7 +47,7 @@ func finished(a Action) bool {
 	switch a.Kind {
 	case KindPause:
 		return a.Carried || age > remotePauseLife
-	case KindAddRelayer, KindRemoveRelayer, KindMigrate, KindAddToken:
+	case KindAddMessenger, KindRemoveMessenger, KindMigrate, KindAddToken:
 		return a.Carried
 	case KindUnpause, KindSetMinAmount, KindSetTokenOpen:
 		return a.Carried && a.Applied
@@ -70,7 +70,7 @@ func tooOldForRemote(a Action, now time.Time) bool {
 // then: any validator can open votes.
 func interesting(a Action) bool {
 	switch a.Kind {
-	case KindPause, KindUnpause, KindAddRelayer, KindRemoveRelayer:
+	case KindPause, KindUnpause, KindAddMessenger, KindRemoveMessenger:
 		return true
 	}
 	return a.PassedAt != 0
