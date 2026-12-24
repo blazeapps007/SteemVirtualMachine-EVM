@@ -27,23 +27,30 @@ const Usage = `usage: steem-oracle-go bridge <command>
   address                          print the operator and bridge addresses
   start                            start the bridge with the first validator set
   actions [--all]                  list open votes
-  approve <number>                 vote for an open action
+  approve <number>                 vote for an open action; new code must be the one this release was made with
+                                   (or add --unpublished)
   pause | unpause                  vote to stop or resume both sides
   tokens                           list the tokens the bridge accepts
   add-token <chain id> <token address> <cap> <daily limit> <minimum>
-                                   vote to accept a token; the chain id is its home, SteemVM or BNB
+                                   vote to accept a token; the chain id is its home, SteemVM or BNB.
+                                   A cap or daily limit can be: none
   close-token <token>              vote to stop new transfers away from its home; the way back stays open
   open-token <token>
   set-cap <token> <amount>         vote for a new supply cap
   set-daily-limit <token> <amount>
-  set-min <token> <amount>         vote for a new minimum transfer
+  set-min <token> <amount>         vote for a new fixed minimum, for both directions
+  set-min-usd <dollars>            vote for the least worth of a transfer to BNB, like 5; 0 switches it off
+  set-price-feed <token> <name>    vote for the price a token is counted at, like STEEM/USD_External, or: none
+  set-price-rate <token> <rate>    vote for what one token counts of that price: 0.004 for SHERPA in STEEM
   set-messenger-balance <amount>   vote for the gas coin a messenger must hold
-  set-messenger-reward <amount>    vote for the STEEM paid per set update or setting
   set-bridge-fee <percent>         vote for the share of a transfer that is the bridge fee, like 0.10; at most 1
   add-rpc <provider> <url>         vote to add a shared RPC address
   remove-rpc <provider> <url>
-  migrate <new minter address>     vote to replace the contract on the other chain; the current
-                                   contract's own address cancels a migration that is waiting
+  upgrade <contract> <address of the new code> [--unpublished]
+                                   vote to run new code. Contracts: minter and vault on the other chain;
+                                   hub, custody, votes, sets, rpcs, tokens and fees on SteemVM. The code
+                                   must be the one this release was made with, unless --unpublished
+  upgrade <contract> cancel        vote for the code in use, which stops an upgrade that is waiting
   clear-alarm                      let this oracle sign again after an alarm
 
 <token> is a symbol from the list (steem, sbd, sherpa) or <chain id>:<token address>.
@@ -95,6 +102,7 @@ func Command(ctx context.Context, cfg Config, args []string, out io.Writer) erro
 		}
 		return listActions(ctx, h, v, *all, out)
 	case "approve":
+		args, unpublished := withoutFlag(args, "--unpublished")
 		if len(args) != 1 {
 			return errors.New("approve needs the action number")
 		}
@@ -120,8 +128,8 @@ func Command(ctx context.Context, cfg Config, args []string, out io.Writer) erro
 					real.Name, real.Symbol, real.Decimals, info.Name, info.Symbol, info.Decimals)
 			}
 		}
-		if a.Kind == KindMigrate {
-			if err := checkMigration(ctx, cfg, h, v, a.Target); err != nil {
+		if a.Kind == KindUpgradeRemote || a.Kind == KindUpgradeLocal {
+			if err := checkUpgradeVote(ctx, cfg, h, a, unpublished, out); err != nil {
 				return err
 			}
 		}
@@ -169,7 +177,11 @@ func proposal(ctx context.Context, cfg Config, h *Hub, view *View, out io.Writer
 		if err != nil {
 			return fail(err)
 		}
-		v, err := ParseUnitsOf(args[1], t.Info.Decimals)
+		parse := ParseLimitOf
+		if cmd == "set-min" {
+			parse = ParseUnitsOf
+		}
+		v, err := parse(args[1], t.Info.Decimals)
 		if err != nil {
 			return fail(err)
 		}
@@ -200,7 +212,7 @@ func proposal(ctx context.Context, cfg Config, h *Hub, view *View, out io.Writer
 			zero.SetInt64(1)
 		}
 		return KindSetTokenOpen, assetTarget(id), zero, nil
-	case "set-messenger-balance", "set-messenger-reward":
+	case "set-min-usd", "set-messenger-balance":
 		if err := want(1); err != nil {
 			return fail(err)
 		}
@@ -211,7 +223,33 @@ func proposal(ctx context.Context, cfg Config, h *Hub, view *View, out io.Writer
 		if cmd == "set-messenger-balance" {
 			return KindMessengerBalance, none, v, nil
 		}
-		return KindMessengerReward, none, v, nil
+		return KindSetMinUSD, none, v, nil
+	case "set-price-feed", "set-price-rate":
+		if err := want(2); err != nil {
+			return fail(err)
+		}
+		id, _, err := findToken(ctx, h, args[0])
+		if err != nil {
+			return fail(err)
+		}
+		if cmd == "set-price-rate" {
+			v, err := ParseUnits(args[1])
+			return KindSetPriceRate, assetTarget(id), v, err
+		}
+		v, err := feedValue(args[1])
+		if err != nil {
+			return fail(err)
+		}
+		if v.Sign() != 0 {
+			now, err := tokensRead[*big.Int](ctx, h, "priceNow", [32]byte(common.BigToHash(v)))
+			if err != nil {
+				return fail(err)
+			}
+			if now.Sign() == 0 {
+				return fail(fmt.Errorf("SteemVM has no price called %q from the last day", args[1]))
+			}
+		}
+		return KindSetPriceFeed, assetTarget(id), v, nil
 	case "set-bridge-fee":
 		if err := want(1); err != nil {
 			return fail(err)
@@ -243,18 +281,8 @@ func proposal(ctx context.Context, cfg Config, h *Hub, view *View, out io.Writer
 			return fail(err)
 		}
 		return KindAddRPC, none, id.Big(), nil
-	case "migrate":
-		if err := want(1); err != nil {
-			return fail(err)
-		}
-		if !common.IsHexAddress(args[0]) {
-			return fail(fmt.Errorf("%q is not an address", args[0]))
-		}
-		target := common.HexToAddress(args[0])
-		if err := checkMigration(ctx, cfg, h, view, target); err != nil {
-			return fail(err)
-		}
-		return KindMigrate, target, zero, nil
+	case "upgrade":
+		return upgradeVote(ctx, cfg, h, args, out)
 	}
 	return fail(fmt.Errorf("unknown command %q\n\n%s", cmd, Usage))
 }
@@ -269,45 +297,6 @@ func parsePercent(s string) (*big.Int, error) {
 		return nil, errors.New("the bridge fee can be 1% at most")
 	}
 	return v, nil
-}
-
-// checkMigration refuses a new BridgeMinter that wasn't deployed to replace the one
-// in use. The contract checks the same, but only when the vote is carried. The
-// address in use is fine: it cancels a waiting migration.
-func checkMigration(ctx context.Context, cfg Config, h *Hub, v *View, target common.Address) error {
-	if target == v.Minter {
-		return nil
-	}
-	remote, err := openRemote(ctx, cfg, h)
-	if err != nil {
-		return err
-	}
-	type origin struct {
-		Previous, Hub common.Address
-		Chain         uint64
-	}
-	got, _, err := onTwo(ctx, remote, func(ctx context.Context, c *ethclient.Client) (o origin, err error) {
-		if code, err := c.CodeAt(ctx, target, nil); err != nil || len(code) == 0 {
-			return o, err
-		}
-		if o.Previous, err = read1[common.Address](ctx, c, &minterABI, target, nil, "previous"); err != nil {
-			return o, err
-		}
-		if o.Hub, err = read1[common.Address](ctx, c, &minterABI, target, nil, "svmHub"); err != nil {
-			return o, err
-		}
-		o.Chain, err = read1[uint64](ctx, c, &minterABI, target, nil, "svmChainId")
-		return o, err
-	})
-	if err != nil {
-		return fmt.Errorf("can't check the new contract: %w", err)
-	}
-	for _, o := range got {
-		if o != (origin{v.Minter, h.Addr, h.chainID.Uint64()}) {
-			return fmt.Errorf("not voting: %s wasn't deployed to replace %s", target, v.Minter)
-		}
-	}
-	return nil
 }
 
 // pauseToLift is the nonce of the latest pause on either side: what an unpause has
@@ -391,6 +380,9 @@ func describe(ctx context.Context, h *Hub, a Action) string {
 	name := KindName(a.Kind)
 	switch a.Kind {
 	case KindSetCap, KindSetDailyLimit, KindSetMinAmount:
+		if t, err := h.TokenInfo(ctx, targetAsset(a.Target)); err == nil && a.Value.Cmp(maxAmount) >= 0 {
+			return name + " " + t.Symbol + " none"
+		}
 		return name + " " + h.Amount(ctx, targetAsset(a.Target), a.Value)
 	case KindAddToken:
 		t, err := h.TokenInfo(ctx, targetAsset(a.Target))
@@ -398,7 +390,7 @@ func describe(ctx context.Context, h *Hub, a Action) string {
 			return name + " " + a.Target.Hex()
 		}
 		return fmt.Sprintf("%s %s (%s) %s:%s, %d decimals, cap %s, daily limit %s, minimum %s", name, t.Symbol, t.Name,
-			h.chainName(t.ChainId), t.Token, t.Decimals, UnitsOf(t.Cap, t.Decimals), UnitsOf(t.DailyLimit, t.Decimals), UnitsOf(t.MinAmount, t.Decimals))
+			h.chainName(t.ChainId), t.Token, t.Decimals, LimitOf(t.Cap, t.Decimals), LimitOf(t.DailyLimit, t.Decimals), UnitsOf(t.MinAmount, t.Decimals))
 	case KindSetTokenOpen:
 		verb := "close-token "
 		if a.Value.Sign() != 0 {
@@ -409,10 +401,23 @@ func describe(ctx context.Context, h *Hub, a Action) string {
 			return verb + a.Target.Hex()
 		}
 		return verb + t.Symbol
-	case KindAddMessenger, KindRemoveMessenger, KindMigrate:
+	case KindAddMessenger, KindRemoveMessenger:
 		return name + " " + a.Target.Hex()
-	case KindMessengerBalance, KindMessengerReward:
+	case KindUpgradeRemote, KindUpgradeLocal:
+		return fmt.Sprintf("%s %s to the code %s", name, h.contractName(ctx, a.Target), common.BigToAddress(a.Value))
+	case KindMessengerBalance:
 		return name + " " + Units(a.Value)
+	case KindSetMinUSD:
+		return name + " $" + Units(a.Value)
+	case KindSetPriceFeed, KindSetPriceRate:
+		v := Units(a.Value)
+		if a.Kind == KindSetPriceFeed {
+			v = feedName(common.BigToHash(a.Value))
+		}
+		if t, err := h.TokenInfo(ctx, targetAsset(a.Target)); err == nil {
+			return name + " " + t.Symbol + " " + v
+		}
+		return name + " " + a.Target.Hex() + " " + v
 	case KindSetBridgeFee:
 		return name + " " + UnitsOf(a.Value, 2) + "%"
 	case KindAddRPC, KindRemoveRPC:
@@ -525,6 +530,15 @@ func status(ctx context.Context, cfg Config, h *Hub, out io.Writer) error {
 		}
 		fmt.Fprintf(out, "  set %d takes effect there after %s%s\n", s.Next.Nonce, unix(s.Next.ReadyAt).UTC().Format(time.DateTime+" MST"), note)
 	}
+	if u := s.Upgrade; u.ReadyAt != 0 {
+		note := ""
+		if strange, err := strangeUpgrade(&bnbView{Upgrade: u}, func(n uint64) (Action, error) { return h.Action(ctx, n) }); err != nil {
+			return err
+		} else if strange {
+			note = ". STEEMVM'S VALIDATORS DIDN'T VOTE FOR IT: vote to pause"
+		}
+		fmt.Fprintf(out, "  %s gets the code %s there after %s%s\n", h.contractName(ctx, u.Target), u.Code, unix(u.ReadyAt).UTC().Format(time.DateTime+" MST"), note)
+	}
 	for _, id := range tokenIDs(tokens) {
 		t := tokens[id]
 		here, err := h.held(ctx, id, t)
@@ -547,18 +561,37 @@ func status(ctx context.Context, cfg Config, h *Hub, out io.Writer) error {
 
 // feeStatus prints what sending costs and who can collect what.
 func feeStatus(ctx context.Context, cfg Config, h *Hub, tokens map[uint32]TokenRow, out io.Writer) error {
-	var bps, fee, reward, pool *big.Int
+	var bps, fee *big.Int
 	for _, f := range []struct {
 		name string
 		to   **big.Int
-	}{{"bridgeFeeBps", &bps}, {"messengerFee", &fee}, {"messengerReward", &reward}, {"rewardPool", &pool}} {
+	}{{"bridgeFeeBps", &bps}, {"messengerFee", &fee}} {
 		var err error
 		if *f.to, err = feesRead[*big.Int](ctx, h, f.name); err != nil {
 			return err
 		}
 	}
 	fmt.Fprintf(out, "fees: %s%% of a transfer, and at least %s STEEM for the messenger\n", UnitsOf(bps, 2), Units(fee))
-	fmt.Fprintf(out, "  %s STEEM per set update or setting, from a pool of %s\n", Units(reward), Units(pool))
+	usd, err := tokensRead[*big.Int](ctx, h, "minUsd")
+	if err != nil {
+		return err
+	}
+	var least, unpriced []string
+	for _, id := range tokenIDs(tokens) {
+		t := tokens[id]
+		v, err := h.Minimum(ctx, id)
+		if err != nil {
+			return err
+		}
+		least = append(least, UnitsOf(v, t.Info.Decimals)+" "+t.Info.Symbol)
+		if v.Cmp(t.Info.MinAmount) == 0 {
+			unpriced = append(unpriced, t.Info.Symbol)
+		}
+	}
+	fmt.Fprintf(out, "  a transfer must be worth $%s: at least %s\n", Units(usd), strings.Join(least, ", "))
+	if len(unpriced) > 0 && usd.Sign() > 0 {
+		fmt.Fprintf(out, "  no price less than a day old, so only the fixed minimum counts: %s\n", strings.Join(unpriced, ", "))
+	}
 	treasury, err := feesRead[common.Address](ctx, h, "treasury")
 	if err != nil {
 		return err

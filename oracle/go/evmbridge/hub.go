@@ -352,6 +352,11 @@ func (h *Hub) Listed(ctx context.Context) (map[uint32]TokenRow, error) {
 	return m, nil
 }
 
+// Minimum is the least of a token that can leave for BNB now.
+func (h *Hub) Minimum(ctx context.Context, asset uint32) (*big.Int, error) {
+	return tokensRead[*big.Int](ctx, h, "minimumOf", asset)
+}
+
 // TokenInfo is a token's description, listed or not.
 func (h *Hub) TokenInfo(ctx context.Context, asset uint32) (Token, error) {
 	h.setMu.Lock()

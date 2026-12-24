@@ -2,6 +2,7 @@ package evmbridge
 
 import (
 	"fmt"
+	"math/big"
 	"time"
 
 	"github.com/ethereum/go-ethereum/common"
@@ -18,7 +19,7 @@ const (
 	useLifetime       = 21 * 24 * time.Hour // to take effect, counted from the proposal
 	remoteLifetime    = 14 * 24 * time.Hour
 	remotePauseLife   = 2 * 24 * time.Hour
-	// A migration carried on its last day still has to wait on BNB.
+	// A raise carried on its last day still has to wait on BNB.
 	followLifetime = useLifetime + 2*24*time.Hour
 )
 
@@ -47,7 +48,7 @@ func finished(a Action) bool {
 	switch a.Kind {
 	case KindPause:
 		return a.Carried || age > remotePauseLife
-	case KindAddMessenger, KindRemoveMessenger, KindMigrate, KindAddToken:
+	case KindAddMessenger, KindRemoveMessenger, KindUpgradeRemote, KindAddToken:
 		return a.Carried
 	case KindUnpause, KindSetMinAmount, KindSetTokenOpen:
 		return a.Carried && a.Applied
@@ -78,18 +79,18 @@ func interesting(a Action) bool {
 
 // bnbView is what two providers both said about the BNB contract's state.
 type bnbView struct {
-	SetHash    common.Hash
-	Next       nextSet
-	Paused     bool
-	LastPause  uint64
-	MigratedTo common.Address
+	SetHash   common.Hash
+	Next      nextSet
+	Paused    bool
+	LastPause uint64
+	Upgrade   nextUpgrade
 }
 
 // view returns that state, or nil while the providers differ.
 func (a *agreed) view() *bnbView {
 	var v []bnbView
 	for _, s := range a.States {
-		v = append(v, bnbView{s.SetHash, s.Next, s.Paused, s.LastPause, s.MigratedTo})
+		v = append(v, bnbView{s.SetHash, s.Next, s.Paused, s.LastPause, s.Upgrade})
 	}
 	if x, found, _ := pick(v); found {
 		return &x
@@ -114,6 +115,25 @@ func strangeSet(b *bnbView, known func(common.Hash) (bool, error)) (active, queu
 	return active, queued, nil
 }
 
+// strangeUpgrade reports new code waiting on BNB that SteemVM's validators didn't
+// vote for: whoever has 75% of the keys is taking the contract over.
+func strangeUpgrade(b *bnbView, vote func(n uint64) (Action, error)) (bool, error) {
+	u := b.Upgrade
+	if u.ReadyAt == 0 {
+		return false, nil
+	}
+	a, err := vote(numberOf(u.Nonce))
+	if isRevert(err, "Unknown") {
+		return true, nil
+	}
+	if err != nil {
+		return false, err
+	}
+	want := Action{Kind: KindUpgradeRemote, Target: u.Target, CreatedAt: u.Nonce >> 32, Value: new(big.Int).SetBytes(u.Code[:])}
+	n := numberOf(u.Nonce)
+	return a.PassedAt == 0 || a.hash(n) != want.hash(n), nil
+}
+
 // strangeUnpause reports that BNB was unpaused although SteemVM's validators
 // haven't lifted the pause BNB had received.
 func strangeUnpause(v *View, b *bnbView) bool {
@@ -121,7 +141,7 @@ func strangeUnpause(v *View, b *bnbView) bool {
 }
 
 // pauseWanted reports whether an alarmed oracle should vote to pause (again):
-// one side still runs, or a set nobody here made waits on BNB, and no passed
+// one side still runs, or a set or code nobody here made waits on BNB, and no passed
 // pause is on its way that would stop it. b is nil if BNB can't be read.
 func pauseWanted(v *View, b *bnbView, strangeQueued bool, actions map[uint64]Action, now time.Time) bool {
 	if !v.Paused {

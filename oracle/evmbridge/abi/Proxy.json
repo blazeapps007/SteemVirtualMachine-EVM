@@ -1,0 +1,16 @@
+[
+{"type":"constructor","inputs":[{"name":"code","type":"address","internalType":"address"},{"name":"upgrader","type":"address","internalType":"address"},{"name":"gov","type":"address","internalType":"address"},{"name":"init","type":"bytes","internalType":"bytes"}],"stateMutability":"nonpayable"},
+{"type":"fallback","stateMutability":"payable"},
+{"type":"receive","stateMutability":"payable"},
+{"type":"function","name":"acceptsCode","inputs":[{"name":"next","type":"address","internalType":"address"}],"outputs":[{"name":"","type":"bool","internalType":"bool"}],"stateMutability":"view"},
+{"type":"function","name":"currentCode","inputs":[],"outputs":[{"name":"","type":"address","internalType":"address"}],"stateMutability":"view"},
+{"type":"function","name":"mayUpgrade","inputs":[{"name":"who","type":"address","internalType":"address"}],"outputs":[{"name":"","type":"bool","internalType":"bool"}],"stateMutability":"view"},
+{"type":"function","name":"upgradeCode","inputs":[{"name":"next","type":"address","internalType":"address"}],"outputs":[],"stateMutability":"nonpayable"},
+{"type":"event","name":"Upgraded","inputs":[{"name":"implementation","type":"address","indexed":true,"internalType":"address"}],"anonymous":false},
+{"type":"error","name":"AddressEmptyCode","inputs":[{"name":"target","type":"address","internalType":"address"}]},
+{"type":"error","name":"BadCode","inputs":[]},
+{"type":"error","name":"ERC1967InvalidImplementation","inputs":[{"name":"implementation","type":"address","internalType":"address"}]},
+{"type":"error","name":"ERC1967NonPayable","inputs":[]},
+{"type":"error","name":"FailedCall","inputs":[]},
+{"type":"error","name":"NotUpgrader","inputs":[]}
+]

@@ -25,6 +25,11 @@ var (
 	MinterABI []byte
 	//go:embed abi/Token.json
 	TokenABI []byte
+	//go:embed abi/Proxy.json
+	ProxyABI []byte
+	// Code has the SHA-256 of every upgradable contract's code, as built for this release.
+	//go:embed code.json
+	Code []byte
 	//go:embed vectors.json
 	Vectors []byte
 )

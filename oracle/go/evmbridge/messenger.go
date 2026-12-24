@@ -338,7 +338,7 @@ func (l *messengerLoop) applyVotes(s messengerView) error {
 		a := s.actions[n]
 		key := fmt.Sprintf("apply %d", n)
 		switch a.Kind {
-		case KindPause, KindAddMessenger, KindRemoveMessenger, KindMigrate, KindAddToken:
+		case KindPause, KindAddMessenger, KindRemoveMessenger, KindUpgradeRemote, KindAddToken:
 			continue // nothing to apply here
 		}
 		if a.PassedAt == 0 || a.Applied || !l.due(key) || !l.myTurn(key, unix(a.PassedAt)) {
@@ -476,6 +476,9 @@ func (l *messengerLoop) jobs(me MessengerInfo, s messengerView, alarmed bool) ([
 		if (a.Kind == KindSetCap || a.Kind == KindSetDailyLimit) && !a.Applied && l.fromRemote(s, a) {
 			continue // SteemVM pays these out, so it goes first
 		}
+		if a.Kind == KindUpgradeRemote && a.CreatedAt <= l.v.PausedAt {
+			continue // a pause ends the upgrades before it; later ones work while paused
+		}
 		if a.Kind == KindAddToken && l.v.Paused {
 			continue // BNB lists nothing while paused
 		}
@@ -486,7 +489,7 @@ func (l *messengerLoop) jobs(me MessengerInfo, s messengerView, alarmed bool) ([
 	}
 	for _, n := range sortedKeys(s.actions) {
 		a := s.actions[n]
-		if a.PassedAt == 0 || (a.Kind != KindSetCap && a.Kind != KindSetDailyLimit && a.Kind != KindMigrate) {
+		if a.PassedAt == 0 || (a.Kind != KindSetCap && a.Kind != KindSetDailyLimit) {
 			continue
 		}
 		ready, err := l.readyAt(a.nonce(n))
@@ -495,6 +498,15 @@ func (l *messengerLoop) jobs(me MessengerInfo, s messengerView, alarmed bool) ([
 		}
 		if !ready.IsZero() && time.Now().After(ready) {
 			others = append(others, l.applyJob(n, a, ready))
+		}
+	}
+	if s.bnb != nil && s.bnbOf == l.v.Minter {
+		j, err := l.applyUpgradeJob(s.bnb)
+		if err != nil {
+			return nil, err
+		}
+		if j != nil {
+			others = append(others, *j)
 		}
 	}
 	if s.bnb != nil && s.bnbOf == l.v.Minter && s.bnb.Next.ReadyAt != 0 {
@@ -615,9 +627,8 @@ func (l *messengerLoop) setJob() (*job, error) {
 			if err != nil {
 				return false, common.Address{}, err
 			}
-			moved, err := read1[common.Address](ctx, c, &minterABI, l.v.Minter, nil, "migratedTo")
 			// One that waits already comes first, whichever it is.
-			return q.ReadyAt == 0 && moved == common.Address{}, q.Carrier, err
+			return q.ReadyAt == 0, q.Carrier, nil
 		},
 		pack: func() ([]byte, error) {
 			sigs, err := l.signed(h, Threshold)
@@ -655,6 +666,31 @@ func (l *messengerLoop) applySetJob(next nextSet) (*job, error) {
 			return q.ReadyAt != 0 && q.Hash == next.Hash, common.Address{}, err
 		},
 		pack: func() ([]byte, error) { return minterABI.Pack("applySet") },
+	}, nil
+}
+
+// applyUpgradeJob puts the new code that waits on BNB into effect once its time has
+// come. Code SteemVM's validators didn't vote for is left alone.
+func (l *messengerLoop) applyUpgradeJob(b *bnbView) (*job, error) {
+	u := b.Upgrade
+	ready := unix(u.ReadyAt).Add(5 * time.Second)
+	if u.ReadyAt == 0 || time.Now().Before(ready) {
+		return nil, nil
+	}
+	strange, err := strangeUpgrade(b, func(n uint64) (Action, error) { return l.hub.Action(l.ctx, n) })
+	if err != nil || strange {
+		return nil, err
+	}
+	return &job{
+		key: fmt.Sprintf("apply upgrade %d", u.Nonce), since: ready, what: fmt.Sprintf("upgrade of %s after its wait", u.Target),
+		needed: func(ctx context.Context, c *ethclient.Client) (bool, common.Address, error) {
+			out, err := read(ctx, c, &minterABI, l.v.Minter, nil, "nextUpgrade")
+			if err != nil {
+				return false, common.Address{}, err
+			}
+			return out[2].(uint64) != 0 && out[0].(*big.Int).Cmp(bigU(u.Nonce)) == 0, common.Address{}, nil
+		},
+		pack: func() ([]byte, error) { return minterABI.Pack("applyUpgrade") },
 	}, nil
 }
 
@@ -743,8 +779,8 @@ func (l *messengerLoop) actionJob(n uint64, a Action, self bool) job {
 				return minterABI.Pack("addMessenger", nonce, a.Target, set, sigs)
 			case KindRemoveMessenger:
 				return minterABI.Pack("removeMessenger", nonce, a.Target, set, sigs)
-			case KindMigrate:
-				return minterABI.Pack("migrate", nonce, a.Target, set, sigs)
+			case KindUpgradeRemote:
+				return minterABI.Pack("queueUpgrade", nonce, a.Target, common.BigToAddress(a.Value), set, sigs)
 			case KindAddToken:
 				t, err := l.hub.TokenInfo(l.ctx, targetAsset(a.Target))
 				if err != nil {
@@ -757,8 +793,7 @@ func (l *messengerLoop) actionJob(n uint64, a Action, self bool) job {
 	}
 }
 
-// queueEntry is when a raise or migration waiting on BNB may be finished; zero if
-// nothing waits.
+// queueEntry is when a raise waiting on BNB may be finished; zero if nothing waits.
 type queueEntry struct {
 	ready, readAt time.Time
 }
@@ -779,7 +814,7 @@ func (l *messengerLoop) readyAt(nonce uint64) (time.Time, error) {
 		if err != nil {
 			return 0, err
 		}
-		if out[0].(uint8) != KindMigrate && paused >= out[2].(uint64) {
+		if paused >= out[2].(uint64) {
 			return 0, nil // a pause cancelled it
 		}
 		return out[3].(uint64), nil
@@ -795,7 +830,7 @@ func (l *messengerLoop) readyAt(nonce uint64) (time.Time, error) {
 	return e.ready, nil
 }
 
-// applyJob finishes a raise or migration once its wait on BNB is over.
+// applyJob finishes a raise once its wait on BNB is over.
 func (l *messengerLoop) applyJob(n uint64, a Action, ready time.Time) job {
 	nonce := bigU(a.nonce(n))
 	return job{
@@ -806,7 +841,7 @@ func (l *messengerLoop) applyJob(n uint64, a Action, ready time.Time) job {
 			if err != nil || out[3].(uint64) == 0 {
 				return false, common.Address{}, err
 			}
-			// A newer vote about the same thing stopped it, such as a cancelled migration.
+			// A newer vote about the same thing stopped it.
 			last, err := read1[*big.Int](ctx, c, &minterABI, l.v.Minter, nil, "lastNonce", [32]byte(actionGroup(a.Kind, a.Target)))
 			return err == nil && last.Cmp(nonce) == 0, common.Address{}, err
 		},
@@ -819,7 +854,7 @@ func actionGroup(kind uint8, target common.Address) common.Hash {
 	switch kind {
 	case KindRemoveMessenger:
 		kind = KindAddMessenger
-	case KindMigrate:
+	case KindUpgradeRemote: // one at a time
 		target = common.Address{}
 	}
 	return hashWords(uint64(kind), target)

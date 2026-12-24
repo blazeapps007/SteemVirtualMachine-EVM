@@ -98,8 +98,7 @@ type Runner struct {
 	shared      messengerView
 }
 
-// track follows one BNB contract. After a migration the old one is still read,
-// so its last returns and deliveries count.
+// track follows the BNB contract.
 type track struct {
 	minter  common.Address
 	cur     cursors
@@ -383,7 +382,7 @@ func (r *Runner) signWithdrawals(ctx context.Context) error {
 	}
 	for _, id := range sortedKeys(r.openWithdraw) {
 		w := r.openWithdraw[id]
-		// The contract address is part of the key, so a migration signs again.
+		// The contract address is part of the key, because it's part of the signature.
 		key := fmt.Sprintf("sign %s %d", r.view.Minter, id)
 		if !r.todo(key) {
 			continue
@@ -409,7 +408,7 @@ func (r *Runner) signWithdrawals(ctx context.Context) error {
 // live stake.
 func (r *Runner) signSet(ctx context.Context) error {
 	v := r.view
-	key := "set " + v.Minter.Hex() + v.PendingHash.Hex() // after a migration it needs a new signature
+	key := "set " + v.Minter.Hex() + v.PendingHash.Hex()
 	if v.PendingHash == (common.Hash{}) || v.Pending.Nonce != v.Active.Nonce+1 || !r.todo(key) {
 		return nil
 	}
@@ -472,13 +471,39 @@ func (r *Runner) readActions(ctx context.Context) error {
 		ns = nil
 	}
 	r.shareActions()
+	r.announceUpgrades(ctx)
 	return nil
+}
+
+// announceUpgrades repeats every hour that new code is on its way. Whoever steals
+// 75% of the keys can vote for it too, so an operator who doesn't know it must see it.
+func (r *Runner) announceUpgrades(ctx context.Context) {
+	warn := func(key string, target, code common.Address, at time.Time) {
+		r.logEvery("upgrade "+key, time.Hour, "BRIDGE UPGRADE: if you don't know about it, vote now: bridge pause",
+			fmt.Errorf("%s gets the code %s from %s on", target, code, at.UTC().Format(time.DateTime+" MST")))
+	}
+	for n, a := range r.openActions {
+		if a.Kind != KindUpgradeLocal || a.PassedAt == 0 || a.CreatedAt <= r.view.PausedAt {
+			continue
+		}
+		wait, err := votesRead[*big.Int](ctx, r.hub, "upgradeDelay")
+		if err != nil {
+			wait = new(big.Int)
+		}
+		warn(fmt.Sprintf("%d", n), a.Target, common.BigToAddress(a.Value), unix(a.PassedAt+wait.Uint64()))
+	}
+	r.messengerMu.Lock()
+	b := r.shared.bnb
+	r.messengerMu.Unlock()
+	if b != nil && b.Upgrade.ReadyAt != 0 {
+		warn(fmt.Sprintf("BNB %d", b.Upgrade.Nonce), b.Upgrade.Target, b.Upgrade.Code, unix(b.Upgrade.ReadyAt))
+	}
 }
 
 func unix(t uint64) time.Time { return time.Unix(int64(t), 0) } //nolint:gosec // block times fit
 
 // signActions approves messengers joining and leaving. Everything else (tokens,
-// limits, RPC addresses, unpausing, migration) needs the operator's command.
+// limits, prices, RPC addresses, unpausing, upgrades) needs the operator's command.
 func (r *Runner) signActions(ctx context.Context) error {
 	for _, n := range sortedKeys(r.openActions) {
 		a := r.openActions[n]
@@ -612,7 +637,7 @@ func (r *Runner) trackFor(minter common.Address) *track {
 func (r *Runner) readBNB(ctx context.Context) error {
 	r.trackFor(r.view.Minter)
 	var errs []error
-	for i := 0; i < len(r.tracks); i++ { // grows while following previous contracts
+	for i := 0; i < len(r.tracks); i++ {
 		t := r.tracks[i]
 		current := t.minter == r.view.Minter
 		if !current && time.Since(t.lastAt) < 30*time.Second {
@@ -636,9 +661,6 @@ func (r *Runner) readBNB(ctx context.Context) error {
 		t.last, t.lastAt = a, time.Now()
 		if current {
 			r.shareBNB(t.minter, a.view())
-		}
-		if prev := a.States[0].Previous; prev != (common.Address{}) && prev == a.States[1].Previous {
-			r.trackFor(prev)
 		}
 		if current && r.store.alarm() == "" {
 			if err := r.checkHealth(ctx, t, a); err != nil {
@@ -732,6 +754,11 @@ func (r *Runner) checkHealth(ctx context.Context, t *track, a *agreed) error {
 		if queued {
 			problems["next set"] = fmt.Sprintf("the validator set %s waits on BNB, which SteemVM never made", common.Hash(b.Next.Hash))
 		}
+		if strange, err := strangeUpgrade(b, r.vote(ctx)); err != nil {
+			return err
+		} else if strange {
+			problems["upgrade"] = fmt.Sprintf("new code %s for %s waits on BNB, which SteemVM's validators didn't vote for", b.Upgrade.Code, b.Upgrade.Target)
+		}
 		if strangeUnpause(r.view, b) {
 			problems["unpause"] = "BNB was unpaused, but SteemVM's validators didn't vote for that"
 		}
@@ -755,6 +782,11 @@ func (r *Runner) knownSet(ctx context.Context) func(common.Hash) (bool, error) {
 		s, err := r.hub.Set(ctx, h)
 		return s.Nonce != 0, err
 	}
+}
+
+// vote reads one of SteemVM's votes.
+func (r *Runner) vote(ctx context.Context) func(uint64) (Action, error) {
+	return func(n uint64) (Action, error) { return r.hub.Action(ctx, n) }
 }
 
 // held is what SteemVM holds of a token: what's locked, or the supply of a
@@ -786,6 +818,11 @@ func (r *Runner) votePause(ctx context.Context) error {
 		if _, strange, err = strangeSet(b, r.knownSet(ctx)); err != nil {
 			return err
 		}
+		code, err := strangeUpgrade(b, r.vote(ctx))
+		if err != nil {
+			return err
+		}
+		strange = strange || code
 	}
 	if !pauseWanted(r.view, b, strange, r.openActions, time.Now()) || !r.ready("pause") {
 		return nil
@@ -918,11 +955,6 @@ func (r *Runner) confirmActions(ctx context.Context) error {
 			a, ok := r.openActions[n]
 			if !ok || a.Carried || a.nonce(n) != x.Nonce || x.Hash != a.hash(n) {
 				continue
-			}
-			if a.Kind == KindMigrate && a.Target != t.minter { // counts only once the tokens have moved
-				if t.last.States[0].MigratedTo != a.Target || t.last.States[1].MigratedTo != a.Target {
-					continue
-				}
 			}
 			if a.Kind == KindAddToken {
 				if err := r.checkAdded(ctx, targetAsset(a.Target), t.last.States); err != nil {
@@ -1167,6 +1199,22 @@ func UnitsOf(v *big.Int, decimals uint8) string {
 
 // ParseUnits reads a decimal amount with up to 18 decimals.
 func ParseUnits(s string) (*big.Int, error) { return ParseUnitsOf(s, 18) }
+
+// LimitOf prints a cap or daily limit, and ParseLimitOf reads one. "none" is the
+// highest number the contracts take.
+func LimitOf(v *big.Int, decimals uint8) string {
+	if v.Cmp(maxAmount) >= 0 {
+		return "none"
+	}
+	return UnitsOf(v, decimals)
+}
+
+func ParseLimitOf(s string, decimals uint8) (*big.Int, error) {
+	if strings.EqualFold(s, "none") {
+		return new(big.Int).Set(maxAmount), nil
+	}
+	return ParseUnitsOf(s, decimals)
+}
 
 // ParseUnitsOf does so for any number of decimals.
 func ParseUnitsOf(s string, decimals uint8) (*big.Int, error) {

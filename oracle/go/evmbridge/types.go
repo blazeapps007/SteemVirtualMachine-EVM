@@ -40,15 +40,21 @@ const (
 	KindSetMinAmount     = uint8(5)
 	KindAddMessenger     = uint8(6)
 	KindRemoveMessenger  = uint8(7)
-	KindMigrate          = uint8(8)
+	KindUpgradeRemote    = uint8(8) // target = the contract on BNB, value = its new code
 	KindAddToken         = uint8(9)
 	KindSetTokenOpen     = uint8(10)
 	KindMessengerBalance = uint8(20)
-	KindMessengerReward  = uint8(21)
 	KindAddRPC           = uint8(22)
 	KindRemoveRPC        = uint8(23)
 	KindSetBridgeFee     = uint8(24)
+	KindSetMinUSD        = uint8(25)
+	KindSetPriceFeed     = uint8(26)
+	KindSetPriceRate     = uint8(27)
+	KindUpgradeLocal     = uint8(28) // target = the contract on SteemVM, value = its new code
 )
+
+// maxAmount as a cap or daily limit means there is none.
+var maxAmount = new(big.Int).Sub(new(big.Int).Lsh(big.NewInt(1), 128), big.NewInt(1))
 
 // Messenger states on the hub.
 const (
@@ -62,8 +68,9 @@ var kindNames = map[uint8]string{
 	KindPause: "pause", KindUnpause: "unpause", KindSetCap: "set-cap", KindSetDailyLimit: "set-daily-limit",
 	KindSetMinAmount: "set-min-amount", KindAddMessenger: "add-messenger", KindRemoveMessenger: "remove-messenger",
 	KindAddToken: "add-token", KindSetTokenOpen: "set-token-open",
-	KindMigrate: "migrate", KindMessengerBalance: "set-messenger-min-balance", KindMessengerReward: "set-messenger-reward",
+	KindUpgradeRemote: "upgrade-bnb", KindUpgradeLocal: "upgrade-steemvm", KindMessengerBalance: "set-messenger-min-balance",
 	KindAddRPC: "add-rpc", KindRemoveRPC: "remove-rpc", KindSetBridgeFee: "set-bridge-fee",
+	KindSetMinUSD: "set-min-usd", KindSetPriceFeed: "set-price-feed", KindSetPriceRate: "set-price-rate",
 }
 
 // KindName is the readable name of an action kind.
@@ -202,8 +209,9 @@ type TokenRow struct {
 }
 
 type listedToken struct {
-	Asset uint32
-	Row   TokenRow
+	Asset   uint32
+	Row     TokenRow
+	Minimum *big.Int // least that can leave for BNB now
 }
 
 // assetState is what BNB holds of one token: the supply of a wrapped token, or
@@ -258,10 +266,11 @@ var (
 	rpcsABI    = mustABI(shared.RpcsABI)
 	tokensABI  = mustABI(shared.TokensABI)
 	custodyABI = mustABI(shared.CustodyABI)
+	proxyABI   = mustABI(shared.ProxyABI)
 	vaultABI   = mustABI(shared.VaultABI)
 	minterABI  = mustABI(shared.MinterABI)
 	tokenABI   = mustABI(shared.TokenABI)
-	allABIs    = []abi.ABI{hubABI, votesABI, feesABI, setsABI, rpcsABI, tokensABI, custodyABI, vaultABI, minterABI, tokenABI}
+	allABIs    = []abi.ABI{hubABI, votesABI, feesABI, setsABI, rpcsABI, tokensABI, custodyABI, vaultABI, minterABI, tokenABI, proxyABI}
 )
 
 type caller interface {
@@ -354,6 +363,9 @@ func TokensABI() abi.ABI { return tokensABI }
 func VaultABI() abi.ABI  { return vaultABI }
 func MinterABI() abi.ABI { return minterABI }
 func TokenABI() abi.ABI  { return tokenABI }
+func SetsABI() abi.ABI   { return setsABI }
+func RpcsABI() abi.ABI   { return rpcsABI }
+func ProxyABI() abi.ABI  { return proxyABI }
 
 // ErrorName is the contract's own error behind a failed call, if there is one.
 func ErrorName(err error) string {

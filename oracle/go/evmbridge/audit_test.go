@@ -3,8 +3,10 @@ package evmbridge
 import (
 	"cmp"
 	"context"
+	"crypto/sha256"
 	"encoding/json"
 	"errors"
+	"io"
 	"math/big"
 	"net/http"
 	"net/http/httptest"
@@ -407,11 +409,11 @@ func TestActionTimes(t *testing.T) {
 	require.True(t, finished(Action{Kind: KindPause, CreatedAt: at(25 * time.Hour)}))
 	require.False(t, finished(Action{Kind: KindSetCap, CreatedAt: at(25 * time.Hour)}))
 	require.True(t, finished(Action{Kind: KindSetCap, CreatedAt: at(8 * day)}))
-	require.False(t, finished(Action{Kind: KindMigrate, CreatedAt: at(20 * day), PassedAt: at(19 * day)}))
-	require.True(t, finished(Action{Kind: KindMigrate, CreatedAt: at(24 * day), PassedAt: at(19 * day)}))
+	require.False(t, finished(Action{Kind: KindUpgradeRemote, CreatedAt: at(20 * day), PassedAt: at(19 * day)}))
+	require.True(t, finished(Action{Kind: KindUpgradeRemote, CreatedAt: at(24 * day), PassedAt: at(19 * day)}))
 	require.True(t, tooOldForRemote(Action{Kind: KindPause, CreatedAt: at(49 * time.Hour)}, now))
-	require.False(t, tooOldForRemote(Action{Kind: KindMigrate, CreatedAt: at(49 * time.Hour)}, now))
-	require.True(t, tooOldForRemote(Action{Kind: KindMigrate, CreatedAt: at(15 * day)}, now))
+	require.False(t, tooOldForRemote(Action{Kind: KindUpgradeRemote, CreatedAt: at(49 * time.Hour)}, now))
+	require.True(t, tooOldForRemote(Action{Kind: KindUpgradeRemote, CreatedAt: at(15 * day)}, now))
 
 	a := Action{CreatedAt: 1_800_000_000}
 	require.EqualValues(t, 77, numberOf(a.nonce(77)))
@@ -553,7 +555,7 @@ func TestJobs(t *testing.T) {
 		4: passed(KindSetCap, assetTarget(0), 50, time.Hour),       // lowering always works
 		5: passed(KindRemoveMessenger, r.operator, 0, time.Minute), // my own removal
 		6: passed(KindRemoveMessenger, addr(20), 0, time.Minute),   // somebody else's
-		7: passed(KindMigrate, addr(21), 0, 15*24*time.Hour),       // too old
+		7: passed(KindUpgradeRemote, addr(21), 0, 15*24*time.Hour), // too old
 	}, tokens: map[uint32]TokenRow{}}
 	keys := func(me MessengerInfo, alarmed bool) []string {
 		// Reading the queue on BNB isn't part of this test.
@@ -612,7 +614,7 @@ func TestReadRemote(t *testing.T) {
 	require.NoError(t, err)
 	want := minterSnapshot{SetNonce: 4, SetBlock: 90, SetCarrier: addr(1), SetHash: [32]byte{4},
 		NextSet: nextSet{Hash: [32]byte{5}, Nonce: 5, ReadyAt: 77, Carrier: addr(2)}, Paused: true, PausedAt: 66, LastPause: big.NewInt(1 << 40),
-		MigratedTo: addr(3), Previous: addr(4), Assets: []assetState{{1, addr(5), big.NewInt(6)}},
+		NextUpgrade: minterUpgrade{big.NewInt(1<<41 | 3), addr(3), 88, addr(4)}, Assets: []assetState{{1, addr(5), big.NewInt(6)}},
 		Returned: []Return{ret(1, 9)}, Deliveries: []Delivery{{big.NewInt(3), 1, addr(6), addr(7), 8, big.NewInt(9)}}}
 	f.constant(minterABI, "snapshot", want)
 	s, err := readRemote(context.Background(), c, addr(9), cursors{}, nil)
@@ -620,8 +622,7 @@ func TestReadRemote(t *testing.T) {
 	require.EqualValues(t, 100, s.Finalized)
 	require.Equal(t, want.NextSet, s.Next)
 	require.EqualValues(t, 1<<40, s.LastPause)
-	require.Equal(t, addr(3), s.MigratedTo)
-	require.Equal(t, addr(4), s.Previous)
+	require.Equal(t, nextUpgrade{Nonce: 1<<41 | 3, Target: addr(3), Code: addr(4), ReadyAt: 88}, s.Upgrade)
 	require.True(t, s.Paused)
 	a := &agreed{States: []*remoteState{s, s}}
 	require.Equal(t, common.Hash{4}, a.view().SetHash)
@@ -630,24 +631,88 @@ func TestReadRemote(t *testing.T) {
 	require.Nil(t, (&agreed{States: []*remoteState{s, &other}}).view())
 }
 
-// M-10: an operator can't open or join a vote to move to a contract that wasn't
-// deployed to replace the one in use. The one in use cancels a migration.
-func TestMigrationTarget(t *testing.T) {
+// Validators vote only for code this release knows, unless they insist. A vote for
+// the code in use stops an upgrade.
+func TestCheckCode(t *testing.T) {
 	f, url := newFake(t)
 	hub := testRunner(t, url).hub
-	hub.Addr = addr(8)
-	v := &View{Minter: addr(9)}
 	cfg := Config{RPCs: []RPC{{Provider: "a", Url: url, Active: true}, {Provider: "b", Url: url + "/", Active: true}}, RPCChainID: 56}
-	check := func(to common.Address) error { return checkMigration(context.Background(), cfg, hub, v, to) }
-
-	require.NoError(t, check(addr(9)), "cancelling")
-	require.ErrorContains(t, check(addr(7)), "wasn't deployed to replace", "no contract there")
+	p := part{name: "minter", addr: addr(9), remote: true}
+	check := func(code common.Address, unpublished bool) error {
+		return checkCode(context.Background(), cfg, hub, p, code, unpublished, io.Discard)
+	}
+	require.ErrorContains(t, check(addr(7), false), "can't check", "not a proxy")
+	f.constant(proxyABI, "currentCode", addr(5))
+	f.constant(proxyABI, "acceptsCode", false)
+	require.NoError(t, check(addr(5), false), "cancelling")
+	require.ErrorContains(t, check(addr(7), true), "no code for the minter")
+	f.constant(proxyABI, "acceptsCode", true)
 	f.code = true
-	require.ErrorContains(t, check(addr(7)), "can't check", "a contract of another kind")
-	f.constant(minterABI, "previous", addr(9))
-	f.constant(minterABI, "svmHub", addr(8))
-	f.constant(minterABI, "svmChainId", uint64(56))
-	require.NoError(t, check(addr(7)))
-	f.constant(minterABI, "svmHub", addr(6))
-	require.ErrorContains(t, check(addr(7)), "wasn't deployed to replace", "made for another hub")
+	require.ErrorContains(t, check(addr(7), false), "Update the oracle first")
+	require.NoError(t, check(addr(7), true))
+	b, err := hub.c.CodeAt(context.Background(), addr(7), nil)
+	require.NoError(t, err)
+	old := publishedCode["minter"]
+	publishedCode["minter"] = sha256.Sum256(b)
+	defer func() { publishedCode["minter"] = old }()
+	require.NoError(t, check(addr(7), false))
+
+	require.Len(t, publishedCode, 9)
+	for name, h := range publishedCode {
+		require.NotEqual(t, common.Hash{}, h, name)
+	}
+}
+
+// New code waiting on BNB is fine only if SteemVM's validators passed exactly that vote.
+func TestStrangeUpgrade(t *testing.T) {
+	a := Action{Kind: KindUpgradeRemote, Target: addr(1), CreatedAt: 1_800_000_000, PassedAt: 1_800_000_050, Value: new(big.Int).SetBytes(addr(2).Bytes())}
+	b := &bnbView{Upgrade: nextUpgrade{Nonce: a.nonce(5), Target: addr(1), Code: addr(2), ReadyAt: 1_800_200_000}}
+	is := func(vote Action) bool {
+		s, err := strangeUpgrade(b, func(n uint64) (Action, error) {
+			require.EqualValues(t, 5, n)
+			return vote, nil
+		})
+		require.NoError(t, err)
+		return s
+	}
+	require.False(t, is(a))
+	for name, change := range map[string]func(*Action){
+		"not passed":     func(x *Action) { x.PassedAt = 0 },
+		"other contract": func(x *Action) { x.Target = addr(3) },
+		"other code":     func(x *Action) { x.Value = new(big.Int).SetBytes(addr(3).Bytes()) },
+		"other vote":     func(x *Action) { x.Kind = KindSetCap },
+		"other time":     func(x *Action) { x.CreatedAt++ },
+	} {
+		x := a
+		change(&x)
+		require.True(t, is(x), name)
+	}
+	_, err := strangeUpgrade(b, func(uint64) (Action, error) { return Action{}, errors.New("node down") })
+	require.Error(t, err)
+	b.Upgrade = nextUpgrade{}
+	s, err := strangeUpgrade(b, nil)
+	require.NoError(t, err)
+	require.False(t, s, "nothing waits")
+}
+
+func TestLimitsAndPrices(t *testing.T) {
+	v, err := ParseLimitOf("none", 6)
+	require.NoError(t, err)
+	require.Equal(t, "none", LimitOf(v, 6))
+	v, err = ParseLimitOf("2.5", 6)
+	require.NoError(t, err)
+	require.Equal(t, "2.5", LimitOf(v, 6))
+
+	v, err = feedValue("STEEM/USD_External")
+	require.NoError(t, err)
+	require.Equal(t, "STEEM/USD_External", feedName(common.BigToHash(v)))
+	v, err = feedValue("none")
+	require.NoError(t, err)
+	require.Equal(t, "none", feedName(common.BigToHash(v)))
+	_, err = feedValue("a name that is longer than thirty-two bytes")
+	require.Error(t, err)
+
+	args, on := withoutFlag([]string{"7", "--unpublished"}, "--unpublished")
+	require.True(t, on)
+	require.Equal(t, []string{"7"}, args)
 }

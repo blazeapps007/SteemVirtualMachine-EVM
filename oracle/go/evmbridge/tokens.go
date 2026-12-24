@@ -57,7 +57,14 @@ func listTokens(ctx context.Context, h *Hub, out io.Writer) error {
 		}
 		fmt.Fprintf(out, "%d  %s  %d:%s%s\n   on SteemVM %-8s %s\n   on BNB     %-8s %s\n   cap %s, daily limit %s, minimum %s\n",
 			id, t.Info.Symbol, t.Info.ChainId, t.Info.Token, closed(t), here, t.SvmToken, there, t.RemoteToken,
-			UnitsOf(limitCap, d), UnitsOf(limit, d), UnitsOf(t.MinAmount, d))
+			LimitOf(limitCap, d), LimitOf(limit, d), UnitsOf(t.MinAmount, d))
+		least, err := h.Minimum(ctx, id)
+		if err != nil {
+			return err
+		}
+		if least.Cmp(t.MinAmount) > 0 {
+			fmt.Fprintf(out, "   to BNB at least %s now\n", UnitsOf(least, d))
+		}
 	}
 	return nil
 }
@@ -173,7 +180,11 @@ func describeToken(ctx context.Context, cfg Config, h *Hub, args []string) (uint
 		return 0, common.Hash{}, err
 	}
 	for i, to := range []**big.Int{&t.Cap, &t.DailyLimit, &t.MinAmount} {
-		if *to, err = ParseUnitsOf(args[2+i], t.Decimals); err != nil {
+		parse := ParseLimitOf
+		if i == 2 {
+			parse = ParseUnitsOf
+		}
+		if *to, err = parse(args[2+i], t.Decimals); err != nil {
 			return 0, common.Hash{}, err
 		}
 	}

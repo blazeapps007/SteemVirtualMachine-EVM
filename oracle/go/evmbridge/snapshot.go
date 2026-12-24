@@ -32,8 +32,7 @@ type remoteState struct {
 	Next       nextSet
 	Paused     bool
 	LastPause  uint64
-	MigratedTo common.Address
-	Previous   common.Address
+	Upgrade    nextUpgrade
 	Assets     []assetState
 	Returns    []Return
 	Deliveries []Delivery
@@ -46,6 +45,14 @@ type nextSet struct {
 	Nonce   uint64
 	ReadyAt uint64 // 0 = nothing waits
 	Carrier common.Address
+}
+
+// nextUpgrade is new code BNB accepted that waits to take effect.
+type nextUpgrade struct {
+	Nonce   uint64
+	Target  common.Address
+	Code    common.Address
+	ReadyAt uint64 // 0 = nothing waits
 }
 
 // asset is what BNB reported about one token; nil if it doesn't list it.
@@ -65,25 +72,32 @@ type cursors struct {
 
 // minterSnapshot is BridgeMinter.Snapshot.
 type minterSnapshot struct {
-	SetNonce   uint64
-	SetBlock   uint64
-	SetCarrier common.Address
-	SetHash    [32]byte
-	NextSet    nextSet
-	Paused     bool
-	PausedAt   uint64
-	LastPause  *big.Int
-	MigratedTo common.Address
-	Previous   common.Address
-	Assets     []assetState
-	Returned   []Return
-	Deliveries []Delivery
-	Actions    []struct {
+	SetNonce    uint64
+	SetBlock    uint64
+	SetCarrier  common.Address
+	SetHash     [32]byte
+	NextSet     nextSet
+	Paused      bool
+	PausedAt    uint64
+	LastPause   *big.Int
+	NextUpgrade minterUpgrade
+	Assets      []assetState
+	Returned    []Return
+	Deliveries  []Delivery
+	Actions     []struct {
 		Nonce       *big.Int
 		Messenger   common.Address
 		BlockNumber uint64
 		ActionHash  [32]byte
 	}
+}
+
+// minterUpgrade is BridgeMinter.NextUpgrade.
+type minterUpgrade struct {
+	Nonce   *big.Int
+	Target  common.Address
+	ReadyAt uint64
+	Code    common.Address
 }
 
 // readRemote reads stored records with two plain calls: most free BNB RPCs
@@ -106,7 +120,8 @@ func readRemote(ctx context.Context, c *ethclient.Client, minter common.Address,
 	}
 	s.SetNonce, s.SetBlock, s.SetHash, s.SetCarrier = v.SetNonce, v.SetBlock, v.SetHash, v.SetCarrier
 	s.Next, s.Paused, s.LastPause = v.NextSet, v.Paused, v.LastPause.Uint64()
-	s.MigratedTo, s.Previous = v.MigratedTo, v.Previous
+	u := v.NextUpgrade
+	s.Upgrade = nextUpgrade{u.Nonce.Uint64(), u.Target, u.Code, u.ReadyAt}
 	s.Assets = v.Assets
 	s.Returns, s.Deliveries = v.Returned, v.Deliveries
 	for _, x := range v.Actions {
