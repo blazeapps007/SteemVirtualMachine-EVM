@@ -68,6 +68,7 @@ SvmDocs' `docusaurus.config.js`. Pages render them with `<ProjectValue keyword="
 | `oracle/.env.example`, `oracle/{go,python,js}/` config and behaviour | `validate/oracle.mdx`, `validate/operations/troubleshooting.md`, `validate/operations/monitoring.md` |
 | `oracle/PROTOCOL.md` (bridge relay, memos, payouts) | `develop/get-steem/bridge-steem.md`, `develop/smart-contracts/name-service.md`, `protocol/modules/steembridge.md` |
 | `oracle/multisigguide.md`, `oracle/PROTOCOL.md` §11, `oracle/multisig/vectors.json` | `validate/svm-bank-multisig.md` |
+| `Instructions/BRIDGE_VALIDATOR_GUIDE.md`, `oracle/go/evmbridge/`, `docs/evm-bridge/SPEC.md` | `validate/bridge-to-bnb-chain.md`, `validate/oracle.mdx` |
 | `Instructions/ORACLE_COMMANDS.md` | `validate/oracle.mdx`, `protocol/steemvmd-cli/cli-commands.md` |
 
 ## For a release

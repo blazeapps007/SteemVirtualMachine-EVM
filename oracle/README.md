@@ -12,6 +12,8 @@ one at a time per validator (they'd race on the same signing key and scan cursor
 
 All three are published as images tagged with the chain release
 (`steemblazer/steemvm-oracle-{go,python,js}:v0.0.9`), which `docker-compose.yml` uses by default.
+The Go client is at `v0.0.9a`: it adds the bridge to BNB Chain, off by default. Validators' guide:
+[`Instructions/BRIDGE_VALIDATOR_GUIDE.md`](../Instructions/BRIDGE_VALIDATOR_GUIDE.md).
 
 ## What they do
 

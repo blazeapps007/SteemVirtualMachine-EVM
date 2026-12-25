@@ -407,8 +407,8 @@ uint256 cap, uint256 dailyLimit, uint256 minAmount`; its action's `target` is th
 
 ## 11. Oracle settings and commands
 
-Settings are in `oracle/.env.example`. The oracle needs its own node's **EVM JSON-RPC** (`[json-rpc] enable = true` in `app.toml`;
-it's off in the template). Its bridge key needs about 1 STEEM for gas: a report costs well under 0.001 STEEM. For the messenger
+Settings are in `oracle/.env.example`. Validators' guide: `Instructions/BRIDGE_VALIDATOR_GUIDE.md`. The oracle needs its own node's **EVM JSON-RPC**: the Docker
+setup switches it on, a node without Docker needs `[json-rpc] enable = true` in `app.toml`. Its bridge key needs about 1 STEEM for gas: a report costs well under 0.001 STEEM. For the messenger
 fee it reads two prices that are already on chain, free and without a key: BNB/USD from Chainlink on BNB Chain and STEEM/USD from SteemVM's price feed. If one is missing
 or old, it asks the oracle's price source (`ORACLE_PRICE_SOURCE`). Without any price, the validator doesn't report that fee; everything else works.
 

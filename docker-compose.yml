@@ -100,10 +100,12 @@ services:
   # three tags move to the new release AS SOON AS it is published (update.sh
   # moves the running oracle right away), while the node's tag above waits for
   # the upgrade height. A release's oracle must therefore work with the chain
-  # both before and after its upgrade. Override with ORACLE_GO_IMAGE /
+  # both before and after its upgrade. The Go oracle can be a release ahead of the
+  # other two: v0.0.9a adds the bridge to BNB Chain, which they don't have yet.
+  # Override with ORACLE_GO_IMAGE /
   # ORACLE_PYTHON_IMAGE / ORACLE_JS_IMAGE on the command line — not in .env (see above).
   oracle-go:
-    image: ${ORACLE_GO_IMAGE:-steemblazer/steemvm-oracle-go:v0.0.9}
+    image: ${ORACLE_GO_IMAGE:-steemblazer/steemvm-oracle-go:v0.0.9a}
     build:
       context: .
       dockerfile: oracle/go/Dockerfile

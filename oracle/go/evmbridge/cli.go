@@ -3,6 +3,7 @@ package evmbridge
 import (
 	"bufio"
 	"context"
+	"crypto/ecdsa"
 	"errors"
 	"flag"
 	"fmt"
@@ -14,6 +15,7 @@ import (
 	"strings"
 	"time"
 
+	"github.com/cosmos/cosmos-sdk/types/bech32"
 	"github.com/ethereum/go-ethereum/accounts/abi"
 	"github.com/ethereum/go-ethereum/common"
 	"github.com/ethereum/go-ethereum/crypto"
@@ -30,7 +32,7 @@ const Usage = `usage: steem-oracle-go bridge <command>
   verify-deployment <file> [--node <SteemVM EVM RPC>]
                                    check how the contracts were created, before the first transfer. The file has the
                                    creation transactions and is published with the addresses
-  address                          print the operator and bridge addresses
+  address                          print the operator and bridge addresses, in both forms
   start                            start the bridge with the first validator set
   actions [--all]                  list open votes
   approve <number> [--yes]         show an open action and vote for it; --yes doesn't ask first. New code must be
@@ -71,7 +73,17 @@ func Command(ctx context.Context, cfg Config, args []string, out io.Writer) erro
 	cmd, args := args[0], args[1:]
 	switch cmd {
 	case "address":
-		fmt.Fprintf(out, "operator   %s\nbridge key %s\n", crypto.PubkeyToAddress(cfg.OperatorKey.PublicKey), crypto.PubkeyToAddress(cfg.BridgeKey.PublicKey))
+		for _, x := range []struct {
+			name string
+			key  *ecdsa.PrivateKey
+		}{{"operator", cfg.OperatorKey}, {"bridge key", cfg.BridgeKey}} {
+			a := crypto.PubkeyToAddress(x.key.PublicKey)
+			same, err := bech32.ConvertAndEncode("steem", a[:]) // for steemvmd tx bank send
+			if err != nil {
+				return err
+			}
+			fmt.Fprintf(out, "%-10s %s = %s\n", x.name, a, same)
+		}
 		return nil
 	case "clear-alarm":
 		was, err := ClearAlarm(cfg.StateDir, cfg.Hub)

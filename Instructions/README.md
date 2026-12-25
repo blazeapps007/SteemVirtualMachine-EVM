@@ -602,6 +602,9 @@ Follow it:
 docker compose logs -f oracle-go     # or oracle-python / oracle-js
 ```
 
+**The bridge to BNB Chain** is part of the Go oracle from `v0.0.9a` on. It's off by default and not on mainnet yet. How to
+update and join: [`BRIDGE_VALIDATOR_GUIDE.md`](BRIDGE_VALIDATOR_GUIDE.md).
+
 ### Manual attestation (fallback)
 
 ```sh

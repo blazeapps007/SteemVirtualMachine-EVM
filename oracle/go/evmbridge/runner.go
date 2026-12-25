@@ -367,8 +367,8 @@ func (r *Runner) ensureRegistered(ctx context.Context) error {
 	if err != nil {
 		return err
 	}
-	if bal.Sign() == 0 {
-		r.fail("register", time.Minute)
+	if bal.Sign() == 0 { // look every minute, not ever later: the bridge starts only once most have registered
+		r.retry["register"] = backoff{until: time.Now().Add(time.Minute)}
 		return fmt.Errorf("send about 1 STEEM to the bridge key %s: it pays the gas for reports", r.hub.Self)
 	}
 	nonce, err := setsRead[*big.Int](ctx, r.hub, "keyNonce", r.operator)

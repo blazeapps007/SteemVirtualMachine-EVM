@@ -32,7 +32,11 @@
 //
 // With ORACLE_MULTISIG_ENABLED=true it also runs the svm.bank multisig signer
 // (its ORACLE_MULTISIG_* / ORACLE_STEEM_ACTIVE_WIF variables are listed in
-// multisig.go and oracle/PROTOCOL.md §11).
+// multisig.go and oracle/PROTOCOL.md §11). With ORACLE_BRIDGE_ENABLED=true it also
+// runs the bridge to BNB Chain (evmbridge.go lists its variables).
+//
+// `steem-oracle-go version` prints the release, `steem-oracle-go bridge` the bridge's
+// operator commands.
 package main
 
 import (
@@ -71,6 +75,10 @@ const keyName = "oracle"
 func main() {
 	logger := log.NewLogger(os.Stdout).With("module", "steem-oracle")
 
+	if len(os.Args) > 1 && os.Args[1] == "version" {
+		fmt.Println(version)
+		return
+	}
 	if len(os.Args) > 1 && os.Args[1] == "bridge" {
 		if err := bridgeCommand(logger, os.Args[2:]); err != nil {
 			fmt.Fprintln(os.Stderr, "error:", err)
@@ -162,7 +170,7 @@ func run(logger log.Logger) error {
 	if err != nil {
 		return fmt.Errorf("reading key address: %w", err)
 	}
-	logger.Info("oracle key loaded", "address", addr.String(), "node_rpc", nodeRPC, "steem_rpc", steemRPC)
+	logger.Info("oracle key loaded", "version", version, "address", addr.String(), "node_rpc", nodeRPC, "steem_rpc", steemRPC)
 
 	// Price feeder: price-feed txs are NOT fee-exempt (unlike bridge
 	// attestations — see oracle/PROTOCOL.md §3), so this must be non-empty
