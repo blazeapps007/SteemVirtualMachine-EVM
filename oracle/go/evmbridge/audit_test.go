@@ -653,7 +653,7 @@ func TestCheckCode(t *testing.T) {
 	f.constant(proxyABI, "currentCode", addr(5))
 	f.constant(proxyABI, "acceptsCode", false)
 	require.NoError(t, check(addr(5), false), "cancelling")
-	require.ErrorContains(t, check(addr(7), true), "no code for the minter")
+	require.ErrorContains(t, check(addr(7), true), "take the code at")
 	f.constant(proxyABI, "acceptsCode", true)
 	f.code = true
 	require.ErrorContains(t, check(addr(7), false), "Update the oracle first")

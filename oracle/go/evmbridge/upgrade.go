@@ -128,7 +128,7 @@ func checkCode(ctx context.Context, cfg Config, h *Hub, p part, code common.Addr
 		fmt.Fprintf(out, "%s is the code the %s uses already: this only stops an upgrade that waits\n", code, p.name)
 		return nil
 	case !f.Accepts:
-		return fmt.Errorf("not voting: there is no code for the %s at %s", p.name, code)
+		return fmt.Errorf("not voting: the %s wouldn't take the code at %s. Either there is none, or it isn't the release right after the one in use", p.name, code)
 	case f.Hash == publishedCode[p.name]:
 		fmt.Fprintf(out, "%s holds the %s of this release (SHA-256 %s)\n", code, p.name, f.Hash)
 		return nil
