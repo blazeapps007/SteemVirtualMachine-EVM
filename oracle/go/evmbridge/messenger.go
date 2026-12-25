@@ -719,7 +719,9 @@ func (l *messengerLoop) setJob() (*job, error) {
 	if err != nil {
 		return nil, err
 	}
-	sigs, weight := collectSigs(l.set, digest, who, all, StrongSet)
+	// The set before it has to sign, and BNB still holds that one if this is needed there. l.set may be old here, or
+	// empty after a restart: it's loaded only before something is sent.
+	_, weight := collectSigs(l.v.Active, digest, who, all, StrongSet)
 	level := setLevel(weight)
 	if level == 0 || tooOldSet(next.Nonce, time.Now()) {
 		return nil, nil
@@ -758,6 +760,10 @@ func (l *messengerLoop) setJob() (*job, error) {
 			return replacesSet(q, hash, next.Nonce, level, keepsSet(waiting, pending, paused), paused), q.Carrier, nil
 		},
 		pack: func() ([]byte, error) {
+			sigs, weight := collectSigs(l.set, digest, who, all, StrongSet)
+			if setLevel(weight) < level {
+				return nil, errNoSigs
+			}
 			return minterABI.Pack("updateValidatorSet", next, l.set.set(), sigs)
 		},
 	}, nil

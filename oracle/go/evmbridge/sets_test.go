@@ -3,6 +3,7 @@ package evmbridge
 import (
 	"context"
 	"math/big"
+	"reflect"
 	"strings"
 	"testing"
 	"time"
@@ -123,12 +124,14 @@ func TestSetJob(t *testing.T) {
 		require.NoError(t, err)
 		return []any{who[:1], []Sig{a}, reached}
 	})
+	last := func(set SetData) SetData { return set } // what this messenger last saw on BNB
 	jobFor := func(w uint16) *job {
 		weight = w
-		l.set = SetData{Nonce: 1, Signers: who, Weights: []uint16{weight, TotalWeight - weight}}
+		set := SetData{Nonce: ago(time.Hour*99)<<32 | 1, Signers: who, Weights: []uint16{weight, TotalWeight - weight}}
 		if who[0].Cmp(who[1]) > 0 {
-			l.set.Signers, l.set.Weights = []common.Address{who[1], who[0]}, []uint16{TotalWeight - weight, weight}
+			set.Signers, set.Weights = []common.Address{who[1], who[0]}, []uint16{TotalWeight - weight, weight}
 		}
+		l.v.Active, l.set = set, last(set)
 		j, err := l.nextSetJob(messengerView{})
 		require.NoError(t, err)
 		return j
@@ -136,6 +139,27 @@ func TestSetJob(t *testing.T) {
 	pend(2 * time.Hour)
 	require.Nil(t, jobFor(SlowSet-1))
 	require.NotNil(t, jobFor(SlowSet))
+	// It looks at BNB only when it sends. Until then it knows nothing after a restart, and old weights later on.
+	last = func(SetData) SetData { return SetData{} }
+	require.NotNil(t, jobFor(SlowSet), "just started, and nothing else to carry")
+	last = func(set SetData) SetData {
+		return SetData{Nonce: 1, Signers: set.Signers, Weights: []uint16{TotalWeight / 2, TotalWeight / 2}}
+	}
+	old := jobFor(SlowSet)
+	require.NotNil(t, old)
+	require.Contains(t, old.what, "signed by 66%")
+	_, err = old.pack()
+	require.ErrorIs(t, err, errNoSigs, "BNB really holds a set in which this is too little")
+	// A validator left or joined: BNB wants each signature at its signer's place.
+	l.set = SetData{Nonce: 1, Signers: []common.Address{{1}, {2}, r.hub.Self}, Weights: []uint16{1, 1, TotalWeight - 2}}
+	raw, err := old.pack()
+	require.NoError(t, err)
+	args, err := minterABI.Methods["updateValidatorSet"].Inputs.Unpack(raw[4:])
+	require.NoError(t, err)
+	sent := reflect.ValueOf(args[2])
+	require.Equal(t, 1, sent.Len())
+	require.Equal(t, uint64(2), sent.Index(0).FieldByName("Index").Uint())
+	last = func(set SetData) SetData { return set }
 	reached = ago(5 * time.Minute)
 	require.Nil(t, jobFor(Threshold), "somebody may still sign")
 	require.NotNil(t, jobFor(StrongSet))
