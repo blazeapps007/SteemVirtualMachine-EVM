@@ -20,6 +20,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/ethereum/go-ethereum/accounts/abi"
 	"github.com/ethereum/go-ethereum/common"
 	"github.com/ethereum/go-ethereum/common/hexutil"
 	"github.com/ethereum/go-ethereum/core/types"
@@ -455,9 +456,9 @@ func TestDutiesDontHoldTheAlarmUp(t *testing.T) {
 	require.GreaterOrEqual(t, r.suspects["set "+common.Hash{0xee}.Hex()].times, 2, "more than one look in one pass")
 }
 
-// M-21: whoever stole a bridge key can empty it. The operator address then pays for the
-// pause vote.
-func TestEmptiedBridgeKeyIsRefilled(t *testing.T) {
+// M-21: whoever stole a bridge key can empty it, and takes everything sent there. The
+// operator address then hands the bridge key's vote in.
+func TestEmptiedBridgeKeyStillVotes(t *testing.T) {
 	h, url := newHooked(t)
 	r := testRunner(t, url)
 	svmSide(t, r, h.fakeNode)
@@ -473,17 +474,20 @@ func TestEmptiedBridgeKeyIsRefilled(t *testing.T) {
 	r.openActions[1] = Action{Kind: KindPause, CreatedAt: ago(time.Minute), Value: new(big.Int)}
 	require.NoError(t, r.store.update(func(s *savedState) { s.Alarm = "x" }))
 	require.NoError(t, r.votePause(context.Background()))
-	require.Len(t, h.sent, 2)
-	who := func(i int) common.Address {
-		a, err := types.Sender(types.LatestSignerForChainID(big.NewInt(56)), h.sent[i])
-		require.NoError(t, err)
-		return a
-	}
-	require.Equal(t, r.operator, who(0))
-	require.Equal(t, r.hub.Self, *h.sent[0].To())
-	require.Equal(t, refill, h.sent[0].Value())
-	require.Equal(t, r.hub.Self, who(1), "and then the vote")
-	require.Equal(t, hubABI.Methods["signAction"].ID, h.sent[1].Data()[:4])
+	require.Len(t, h.sent, 1)
+	tx := h.sent[0]
+	from, err := types.Sender(types.LatestSignerForChainID(big.NewInt(56)), tx)
+	require.NoError(t, err)
+	require.Equal(t, r.operator, from)
+	require.Zero(t, tx.Value().Sign())
+	in, err := hubABI.Methods["signAction"].Inputs.Unpack(tx.Data()[4:])
+	require.NoError(t, err)
+	require.Equal(t, hubABI.Methods["signAction"].ID, tx.Data()[:4])
+	sig := *abi.ConvertType(in[1], new(Sig)).(*Sig)
+	raw := append(append(sig.R[:], sig.S[:]...), sig.V-27)
+	key, err := crypto.SigToPub(Digest(r.view.Domain, r.openActions[1].hash(1)).Bytes(), raw)
+	require.NoError(t, err)
+	require.Equal(t, r.hub.Self, crypto.PubkeyToAddress(*key), "the vote is the bridge key's")
 }
 
 // L-32: an alarmed oracle also signs a pause that has passed, until it's on BNB: the
@@ -646,6 +650,7 @@ func TestKeysAreReplacedDuringAnAlarm(t *testing.T) {
 	}
 	f.constant(setsABI, "activeHash", [32]byte(h1))
 	f.constant(setsABI, "pendingHash", [32]byte(h2))
+	f.constant(setsABI, "getSet", next)
 	f.constant(custodyABI, "lastId", new(big.Int))
 	f.constant(tokensABI, "listed", []listedToken{})
 	f.constant(setsABI, "stakesNow", []common.Address{r.operator}, []*big.Int{big.NewInt(1e18)})

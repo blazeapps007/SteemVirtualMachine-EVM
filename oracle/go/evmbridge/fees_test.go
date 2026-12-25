@@ -67,6 +67,9 @@ func testFees(t *testing.T) (*fakeNode, *feeLoop) {
 	f.constant(feesABI, "treasury", addr(6))
 	f.constant(feesABI, "claimable", []*big.Int{new(big.Int), new(big.Int)})
 	f.constant(feesABI, "reports", new(big.Int), uint64(0))
+	f.constant(feesABI, "messengerFee", big.NewInt(1))
+	f.constant(feesABI, "hourFee", big.NewInt(1))
+	f.constant(feesABI, "hourStart", uint64(0))
 	r.cfg.FixedCoinPrice = 1000
 	return f, &feeLoop{Runner: r, ctx: context.Background(), claimed: map[string]time.Time{}}
 }
@@ -92,6 +95,11 @@ func TestFeeReport(t *testing.T) {
 	f.constant(feesABI, "reports", in[0], uint64(time.Now().Unix())) //nolint:gosec // test
 	require.NoError(t, l.pass())
 	require.Len(t, f.sent, 1, "nothing changed")
+	f.constant(feesABI, "messengerFee", big.NewInt(2))
+	require.NoError(t, l.pass())
+	require.Len(t, f.sent, 2, "the hub's fee is still on its way up")
+	f.sent = f.sent[:1]
+	l.reportedAt = time.Time{}
 
 	// Without a price nothing is reported, and the old fee stays.
 	f.constant(feesABI, "reports", new(big.Int), uint64(0))

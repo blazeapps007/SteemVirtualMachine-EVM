@@ -182,6 +182,9 @@ func (h *Hub) View(ctx context.Context) (*View, error) {
 	if v.Active, err = h.Set(ctx, v.ActiveHash); err != nil {
 		return nil, err
 	}
+	if v.PendingHash != v.ActiveHash { // the same set may be made again later: then only its time differs
+		h.forgetSet(v.PendingHash)
+	}
 	if v.Pending, err = h.Set(ctx, v.PendingHash); err != nil {
 		return nil, err
 	}
@@ -231,6 +234,12 @@ func (h *Hub) Set(ctx context.Context, hash common.Hash) (SetData, error) {
 	h.sets[hash] = s
 	h.setMu.Unlock()
 	return s, nil
+}
+
+func (h *Hub) forgetSet(hash common.Hash) {
+	h.setMu.Lock()
+	delete(h.sets, hash)
+	h.setMu.Unlock()
 }
 
 func (h *Hub) Withdrawal(ctx context.Context, id uint64) (Withdrawal, error) {
@@ -335,7 +344,7 @@ func (h *Hub) StakesAt(ctx context.Context, block *big.Int, s SetData) ([]Stake,
 				return nil, err
 			}
 			if taken != (common.Address{}) && taken != op {
-				signer = common.BytesToAddress(crypto.Keccak256(word(op))[12:])
+				signer = placeholder(op)
 			}
 		}
 		if listed := s.signerOf(op); listed != (common.Address{}) && listed != signer {
@@ -343,13 +352,19 @@ func (h *Hub) StakesAt(ctx context.Context, block *big.Int, s SetData) ([]Stake,
 			if err != nil {
 				return nil, err
 			}
-			if owner == op {
+			// Its own address, or the placeholder: it registered its first key in that block.
+			if owner == op || listed == op || listed == placeholder(op) {
 				signer = listed
 			}
 		}
 		stakes[i] = Stake{Signer: signer, Tokens: amounts[i]}
 	}
 	return stakes, nil
+}
+
+// placeholder stands for a validator whose address is another one's bridge key.
+func placeholder(op common.Address) common.Address {
+	return common.BytesToAddress(crypto.Keccak256(word(op))[12:])
 }
 
 func tokensRead[T any](ctx context.Context, h *Hub, method string, args ...any) (T, error) {
@@ -460,20 +475,27 @@ func (h *Hub) PayOut(ctx context.Context, minter common.Address, number uint64) 
 	return h.send(ctx, h.key, 0, payGas, &hubABI, h.Addr, "payOut", minter, bigU(number))
 }
 
-// A refill is what the operator address gives the bridge key during an alarm: whoever
-// stole that key can empty it, and an empty key can't vote to pause.
-var (
-	refillBelow = big.NewInt(20_000_000_000_000_000) // 0.02 STEEM
-	refill      = big.NewInt(50_000_000_000_000_000)
-)
+// voteBalance is what a key needs to propose a vote and sign it (0.02 STEEM).
+var voteBalance = big.NewInt(20_000_000_000_000_000)
 
-// Refill tops the bridge key up from another key if it has too little to vote.
-func (h *Hub) Refill(ctx context.Context, from *ecdsa.PrivateKey) (bool, error) {
+// payer is the hub client to vote to pause with: h itself, or one that sends from the
+// operator address if the bridge key is almost empty. Whoever stole that key takes every
+// STEEM sent to it, so filling it up again wouldn't help.
+func (h *Hub) payer(ctx context.Context, operator *ecdsa.PrivateKey) *Hub {
 	have, err := h.c.BalanceAt(ctx, h.Self, nil)
-	if err != nil || have.Cmp(refillBelow) >= 0 {
-		return false, err
+	if err != nil || have.Cmp(voteBalance) >= 0 {
+		return h
 	}
-	return true, h.submit(ctx, from, 0, maxTxGas, h.Self, refill, "gas for the bridge key", nil)
+	return h.with(operator)
+}
+
+// with is the same hub, sending with another key.
+func (h *Hub) with(key *ecdsa.PrivateKey) *Hub {
+	return &Hub{
+		c: h.c, chainID: h.chainID, key: key, Self: crypto.PubkeyToAddress(key.PublicKey),
+		Addr: h.Addr, Votes: h.Votes, Fees: h.Fees, Sets: h.Sets, Rpcs: h.Rpcs, Tokens: h.Tokens, Custody: h.Custody,
+		RemoteChainID: h.RemoteChainID, sets: map[common.Hash]SetData{}, infos: map[uint32]Token{},
+	}
 }
 
 // listingGas is what the vote that completes a listing needs on top: it creates

@@ -678,7 +678,7 @@ func SignAction(ctx context.Context, h *Hub, key *ecdsa.PrivateKey, domain commo
 }
 
 // openVote finds the vote about a change that still collects signatures or
-// waits to take effect.
+// waits to take effect. One that's stuck doesn't count: it needs a new vote.
 func openVote(ctx context.Context, h *Hub, count uint64, kind uint8, target common.Address, value *big.Int) (uint64, Action, error) {
 	ns := upTo(max(1, count-min(count, 1000)), count)
 	list, err := h.ActionList(ctx, ns)
@@ -687,7 +687,7 @@ func openVote(ctx context.Context, h *Hub, count uint64, kind uint8, target comm
 	}
 	for i := len(list) - 1; i >= 0; i-- {
 		a := list[i]
-		if a.Kind != kind || a.Target != target || a.Value.Cmp(value) != 0 || finished(a) {
+		if a.Kind != kind || a.Target != target || a.Value.Cmp(value) != 0 || finished(a) || replaceable(a, time.Now()) {
 			continue
 		}
 		open, err := votesRead[bool](ctx, h, "isOpen", bigU(ns[i]))
@@ -698,7 +698,8 @@ func openVote(ctx context.Context, h *Hub, count uint64, kind uint8, target comm
 	return 0, Action{}, nil
 }
 
-// Vote signs the open vote about a change, or proposes it first.
+// Vote signs the open vote about a change, or proposes it first. h pays for it; the
+// vote is key's.
 func Vote(ctx context.Context, h *Hub, key *ecdsa.PrivateKey, v *View, kind uint8, target common.Address, value *big.Int) (uint64, Action, error) {
 	n, a, err := openVote(ctx, h, v.Actions, kind, target, value)
 	if err != nil {
@@ -976,19 +977,18 @@ func (r *Runner) votePause(ctx context.Context) error {
 	if signed || (n == 0 && !wanted) || (a.PassedAt == 0 && !wanted) {
 		return nil
 	}
-	if filled, err := h.Refill(ctx, r.cfg.OperatorKey); err != nil {
-		r.logEvery("refill", time.Minute, "bridge: the bridge key has no STEEM to vote with, and the operator address couldn't send any", err)
-	} else if filled {
-		r.log.Info("bridge: sent the bridge key STEEM for its pause vote", "from", r.operator, "amount", Units(refill))
+	from := h.payer(ctx, r.cfg.OperatorKey)
+	if from != h {
+		r.logEvery("payer", 10*time.Minute, "bridge: the operator address pays for this validator's pause vote", errors.New("the bridge key has no STEEM"))
 	}
 	var err error
 	if n != 0 {
-		if err = SignAction(ctx, h, h.key, r.view.Domain, n, a); isRevert(err, "Expired") {
+		if err = SignAction(ctx, from, h.key, r.view.Domain, n, a); isRevert(err, "Expired") {
 			r.mark(pauseKey(r.view, n)) // it no longer counts
 			return nil
 		}
 	} else {
-		n, _, err = Vote(ctx, h, h.key, r.view, KindPause, common.Address{}, new(big.Int))
+		n, _, err = Vote(ctx, from, h.key, r.view, KindPause, common.Address{}, new(big.Int))
 	}
 	if err != nil && !isRevert(err, "AlreadyDone") {
 		r.retry["pause"] = backoff{until: time.Now().Add(3 * time.Second)}

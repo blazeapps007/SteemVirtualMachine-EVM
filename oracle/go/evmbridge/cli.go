@@ -8,6 +8,7 @@ import (
 	"fmt"
 	"io"
 	"math/big"
+	"slices"
 	"sort"
 	"strconv"
 	"strings"
@@ -26,6 +27,9 @@ const Usage = `usage: steem-oracle-go bridge <command>
 
   run                              run only the bridge (without the Steem oracle)
   status                           show the bridge as this validator sees it
+  verify-deployment <file> [--node <SteemVM EVM RPC>]
+                                   check how the contracts were created, before the first transfer. The file has the
+                                   creation transactions and is published with the addresses
   address                          print the operator and bridge addresses
   start                            start the bridge with the first validator set
   actions [--all]                  list open votes
@@ -91,6 +95,8 @@ func Command(ctx context.Context, cfg Config, args []string, out io.Writer) erro
 		return nil
 	case "tokens":
 		return listTokens(ctx, h, out)
+	case "verify-deployment":
+		return verifyDeployment(ctx, cfg, h, args, out)
 	case "new-key":
 		return newKey(ctx, cfg, h, out)
 	}
@@ -153,22 +159,28 @@ func Command(ctx context.Context, cfg Config, args []string, out io.Writer) erro
 		if !yes && !confirmed(cfg.In, out, "Vote for it? Type yes: ") {
 			return errors.New("not voted")
 		}
-		return already(SignAction(ctx, h, cfg.BridgeKey, v.Domain, n, a))
+		who, _, _, err := h.Signatures(ctx, Digest(v.Domain, a.hash(n)))
+		if err != nil {
+			return err
+		}
+		if slices.Contains(who, h.Self) {
+			fmt.Fprintln(out, "this validator had voted for it already; it's only counted again, with today's weights")
+		}
+		return SignAction(ctx, h, cfg.BridgeKey, v.Domain, n, a)
 	}
 	kind, target, value, err := proposal(ctx, cfg, h, v, out, cmd, args)
 	if err != nil {
 		return err
 	}
+	from := h
 	if kind == KindPause {
-		if filled, err := h.Refill(ctx, cfg.OperatorKey); err != nil {
-			fmt.Fprintf(out, "the bridge key has no STEEM, and the operator address couldn't send any: %v\n", err)
-		} else if filled {
-			fmt.Fprintf(out, "sent the bridge key %s STEEM from the operator address\n", Units(refill))
+		if from = h.payer(ctx, cfg.OperatorKey); from != h {
+			fmt.Fprintln(out, "the bridge key has no STEEM, so the operator address pays for this vote")
 		}
 	}
-	n, _, err := Vote(ctx, h, cfg.BridgeKey, v, kind, target, value)
+	n, _, err := Vote(ctx, from, cfg.BridgeKey, v, kind, target, value)
 	if err != nil {
-		return already(err)
+		return err
 	}
 	fmt.Fprintf(out, "voted for action %d: %s\nOthers approve it with: bridge approve %d\n", n,
 		describe(ctx, h, Action{Kind: kind, Target: target, Value: value}), n)
@@ -378,7 +390,11 @@ func pauseToLift(ctx context.Context, cfg Config, h *Hub, v *View, out io.Writer
 		latest = max(latest, x.Uint64())
 	}
 	if latest == 0 {
-		return nil, errors.New("the bridge was never paused")
+		if !v.Paused {
+			return nil, errors.New("the bridge was never paused")
+		}
+		fmt.Fprintln(out, "opening the bridge for the first time")
+		return new(big.Int), nil
 	}
 	fmt.Fprintf(out, "lifting every pause up to the one of %s\n", timeOf(latest).UTC().Format(time.DateTime+" MST"))
 	return bigU(latest), nil
@@ -404,13 +420,6 @@ func warnLarger(ctx context.Context, h *Hub, v *View, out io.Writer, asset uint3
 			n, UnitsOf(sum, t.Info.Decimals), plain(t.Info.Symbol))
 	}
 	return nil
-}
-
-func already(err error) error {
-	if isRevert(err, "AlreadyDone") {
-		return errors.New("this validator has already voted for it")
-	}
-	return err
 }
 
 // RPCID is an RPC address's id on the hub.
@@ -541,6 +550,9 @@ func status(ctx context.Context, cfg Config, h *Hub, out io.Writer) error {
 	}
 	fmt.Fprintf(out, "hub %s\ncustody %s\nminter %s on chain %d\n", h.Addr, h.Custody, v.Minter, h.RemoteChainID)
 	fmt.Fprintf(out, "started %t, paused %t, retired %t, transfers out %d, votes %d\n", v.started(), v.Paused, v.Retired, v.LastID, v.Actions)
+	if v.Paused && v.PauseNonce == 0 {
+		fmt.Fprintln(out, "  it hasn't been opened for transfers yet: that takes a vote (bridge unpause)")
+	}
 	fmt.Fprintf(out, "this bridge key %s has weight %d\n", h.Self, v.Active.weightOf(h.Self))
 	st, err := openStore(cfg.StateDir, h.Addr)
 	if err != nil {

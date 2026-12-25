@@ -2,7 +2,7 @@ module steemvm
 
 go 1.26.6
 
-toolchain go1.26.11
+toolchain go1.26.12
 
 replace (
 	// support for go 1.26 (remove when cosmossdk.io/log is updated)
@@ -541,7 +541,7 @@ require (
 	golang.org/x/exp v0.0.0-20260908205506-85c1c2202aba // indirect
 	golang.org/x/exp/typeparams v0.0.0-20250210185358-939b2ce775ac // indirect
 	golang.org/x/mod v0.42.0 // indirect
-	golang.org/x/net v0.63.0 // indirect
+	golang.org/x/net v0.64.0 // indirect
 	golang.org/x/oauth2 v0.37.0 // indirect
 	golang.org/x/sync v0.25.0 // indirect
 	golang.org/x/sys v0.50.0

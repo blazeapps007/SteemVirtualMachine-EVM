@@ -1,6 +1,8 @@
 [
 {"type":"function","name":"action","inputs":[{"name":"number","type":"uint256","internalType":"uint256"}],"outputs":[{"name":"","type":"tuple","internalType":"struct SvmBridgeVotes.Action","components":[{"name":"kind","type":"uint8","internalType":"uint8"},{"name":"target","type":"address","internalType":"address"},{"name":"createdAt","type":"uint64","internalType":"uint64"},{"name":"passedAt","type":"uint64","internalType":"uint64"},{"name":"applied","type":"bool","internalType":"bool"},{"name":"carried","type":"bool","internalType":"bool"},{"name":"value","type":"uint256","internalType":"uint256"}]}],"stateMutability":"view"},
 {"type":"function","name":"bridgePart","inputs":[],"outputs":[{"name":"","type":"bytes32","internalType":"bytes32"}],"stateMutability":"pure"},
+{"type":"function","name":"bridgeRelease","inputs":[],"outputs":[{"name":"","type":"uint256","internalType":"uint256"}],"stateMutability":"pure"},
+{"type":"function","name":"carriedLift","inputs":[],"outputs":[{"name":"","type":"uint256","internalType":"uint256"}],"stateMutability":"view"},
 {"type":"function","name":"carry","inputs":[{"name":"number","type":"uint256","internalType":"uint256"}],"outputs":[{"name":"kind","type":"uint8","internalType":"uint8"},{"name":"target","type":"address","internalType":"address"}],"stateMutability":"nonpayable"},
 {"type":"function","name":"count","inputs":[],"outputs":[{"name":"","type":"uint256","internalType":"uint256"}],"stateMutability":"view"},
 {"type":"function","name":"custody","inputs":[],"outputs":[{"name":"","type":"address","internalType":"contract SvmBridgeCustody"}],"stateMutability":"view"},
@@ -26,6 +28,7 @@
 {"type":"event","name":"Initialized","inputs":[{"name":"version","type":"uint64","indexed":false,"internalType":"uint64"}],"anonymous":false},
 {"type":"error","name":"AlreadyDone","inputs":[]},
 {"type":"error","name":"BadAction","inputs":[]},
+{"type":"error","name":"BadWait","inputs":[]},
 {"type":"error","name":"Expired","inputs":[]},
 {"type":"error","name":"InvalidInitialization","inputs":[]},
 {"type":"error","name":"IsPaused","inputs":[]},

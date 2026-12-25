@@ -615,10 +615,17 @@ language must do exactly the same way:
   STEEM per BNB is Chainlink's BNB/USD on BNB Chain (`0x0567F2323251f0Aab15c8dFb1967E4e8A7D42aeE`; testnet `0x2514895c72f50D8bd4B4F9b1110F0D6bD2c97526`;
   the lower answer of two providers, at most 3 hours old) over `STEEM/USD_External` from the price precompile `0x…0902` (at most 24 hours old). If either is missing,
   take both prices from `ORACLE_PRICE_SOURCE`. Without a price, report nothing.
-- **Alarm:** stop signing at once, remember it across restarts, and vote to pause (SPEC §9). Remember what an operator has cleared, and raise it again only for something new. While the bridge is
+  The hub's fee at most doubles per hour: while `messengerFee == 2 × hourFee` and an hour has passed since `hourStart`, report again.
+- **Votes only BNB puts into effect** (add or remove a messenger or token, upgrade there): if one passed more than a day ago and was never carried, propose the same again instead of signing the old one.
+  While BNB's waiting upgrade is for the other contract, don't send one. An unpause with the value 0 opened a new bridge and isn't carried. With 9000 weight, an unpause is also carried while BNB runs, if BNB's `lifted` is lower and the pause it names
+  is less than 2 days old.
+- **An unsigned validator set:** if the pending set has no 7500 weight of signatures an hour after `createdAt`, start another one, unless this operator is `starter` or `barredUntil` hasn't passed.
+- **Signatures:** anyone may hand them in. A repeated one changes nothing and costs its gas; a wrong one gives `NotValidator`.
+- **Alarm:** stop signing at once, remember it across restarts, and vote to pause (SPEC §9). If the bridge key holds less than 0.02 STEEM, propose and hand in its signature from the operator address. Don't send it STEEM: whoever stole it takes that. Remember what an operator has cleared, and raise it again only for something new. While the bridge is
   paused, go on registering the validator's own new bridge key and signing validator sets.
 - **Payouts** run beside the loop that reads BNB, never in it. After three failures try once a day. Skip SteemVM's module accounts: the chain refuses them only when the block is made, so there's no receipt.
 - **A new bridge key** counts from the next validator set on. Until then the previous key signs that set.
-- **A validator set made while a key was being replaced** may list the validator's other key: accept it if `SvmBridgeSets.operatorOfKey` names the same operator.
+- **A validator set made while a key was being replaced** may list the validator's other key: accept it if `SvmBridgeSets.operatorOfKey` names the same operator, or if it's the
+  operator address itself (or its placeholder, `keccak256(abi.encode(operator))`): the validator registered its first key in that very block.
 - **After a set change** repeat every report that isn't final yet: the hub then recounts it against the new set.
 - State is in `evm_bridge_state.json` and the generated key in `evm_bridge_key` (both in `ORACLE_STATE_DIR`).

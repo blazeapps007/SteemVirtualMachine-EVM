@@ -30,6 +30,9 @@ var (
 	// Code has the SHA-256 of every upgradable contract's code, as built for this release.
 	//go:embed code.json
 	Code []byte
+	// ProxyCode is the size and the SHA-256 of BridgeProxy's creation code.
+	//go:embed proxy.json
+	ProxyCode []byte
 	//go:embed vectors.json
 	Vectors []byte
 )

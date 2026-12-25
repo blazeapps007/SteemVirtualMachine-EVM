@@ -26,7 +26,10 @@ const (
 	// dropAfter gives a jailed validator time to come back before its messenger
 	// entry is removed.
 	dropAfter = time.Hour
-	listCheck = 5 * time.Minute
+	// retrySetAfter is how long the validators get to sign a set before somebody else
+	// may start another (SvmBridgeSets.RETRY_AFTER).
+	retrySetAfter = time.Hour
+	listCheck     = 5 * time.Minute
 )
 
 // messengerView is what the validator loop shares with the loops beside it.
@@ -334,6 +337,11 @@ func (l *messengerLoop) startSetUpdate(s messengerView) error {
 		wait *= 2 // the safety net, if no messenger does it
 	}
 	from := unix(last.Uint64()).Add(wait + 5*time.Second)
+	if again, err := l.unsignedSet(); err != nil {
+		return err
+	} else if !again.IsZero() && again.Before(from) {
+		from = again
+	}
 	if l.setSince.After(from) {
 		from = l.setSince
 	}
@@ -350,6 +358,32 @@ func (l *messengerLoop) startSetUpdate(s messengerView) error {
 	delete(l.wait, "start set")
 	l.log.Info("bridge: stake changed, started a validator-set update")
 	return nil
+}
+
+// unsignedSet is from when on this validator may replace the pending set, because the
+// others don't sign it: stake or keys changed again right after it was made. Zero if
+// they did sign, or if this validator has to wait like for any other update.
+func (l *messengerLoop) unsignedSet() (time.Time, error) {
+	if l.v.Pending.Nonce != l.v.Active.Nonce+1 {
+		return time.Time{}, nil
+	}
+	_, _, signedAt, err := l.hub.Signatures(l.ctx, Digest(l.v.Domain, HashSet(l.v.Pending.set())))
+	if err != nil || signedAt != 0 {
+		return time.Time{}, err
+	}
+	starter, err := setsRead[common.Address](l.ctx, l.hub, "starter")
+	if err != nil || starter == l.operator {
+		return time.Time{}, err
+	}
+	barred, err := setsRead[*big.Int](l.ctx, l.hub, "barredUntil", l.operator)
+	if err != nil {
+		return time.Time{}, err
+	}
+	from := unix(l.v.Pending.CreatedAt).Add(retrySetAfter + 5*time.Second)
+	if until := unix(barred.Uint64()).Add(5 * time.Second); until.After(from) {
+		from = until
+	}
+	return from, nil
 }
 
 // applyVotes puts passed votes into effect on SteemVM.
@@ -517,8 +551,16 @@ func (l *messengerLoop) jobs(me MessengerInfo, s messengerView, alarmed bool) ([
 		if (a.Kind == KindSetCap || a.Kind == KindSetDailyLimit) && !a.Applied && l.fromRemote(s, a) {
 			continue // SteemVM pays these out, so it goes first
 		}
-		if a.Kind == KindUpgradeRemote && a.CreatedAt <= l.v.PausedAt {
-			continue // a pause ends the upgrades before it; later ones work while paused
+		if a.Kind == KindUpgradeRemote {
+			if a.CreatedAt <= l.v.PausedAt {
+				continue // a pause ends the upgrades before it; later ones work while paused
+			}
+			if b := s.bnb; b != nil && s.bnbOf == l.v.Minter && b.Upgrade.ReadyAt != 0 && b.Upgrade.Target != a.Target {
+				continue // BNB takes one contract after the other
+			}
+		}
+		if a.Kind == KindUnpause && a.Value.Sign() == 0 {
+			continue // it opened SteemVM's side; BNB's starts open
 		}
 		if a.Kind == KindAddToken && l.v.Paused {
 			continue // BNB lists nothing while paused
@@ -800,8 +842,14 @@ func (l *messengerLoop) actionJob(n uint64, a Action, self bool) job {
 				return err == nil && lifted.Cmp(nonce) < 0, common.Address{}, err
 			case KindUnpause: // nothing to lift, or a newer pause
 				paused, err := read1[bool](ctx, c, &minterABI, l.v.Minter, nil, "paused")
-				if err != nil || !paused {
+				if err != nil {
 					return false, common.Address{}, err
+				}
+				if !paused { // with 90% it also ends a pause that never got there, as long as somebody still could carry it
+					lifted, err := read1[*big.Int](ctx, c, &minterABI, l.v.Minter, nil, "lifted")
+					if err != nil || lifted.Cmp(a.Value) >= 0 || time.Since(timeOf(a.Value.Uint64())) > remotePauseLife {
+						return false, common.Address{}, err
+					}
 				}
 				pause, err := read1[*big.Int](ctx, c, &minterABI, l.v.Minter, nil, "lastPause")
 				return err == nil && pause.Cmp(a.Value) <= 0, common.Address{}, err
@@ -902,11 +950,8 @@ func (l *messengerLoop) applyJob(n uint64, a Action, ready time.Time) job {
 
 // actionGroup mirrors BridgeMinter._group.
 func actionGroup(kind uint8, target common.Address) common.Hash {
-	switch kind {
-	case KindRemoveMessenger:
+	if kind == KindRemoveMessenger {
 		kind = KindAddMessenger
-	case KindUpgradeRemote: // one at a time
-		target = common.Address{}
 	}
 	return hashWords(uint64(kind), target)
 }

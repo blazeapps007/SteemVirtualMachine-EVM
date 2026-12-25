@@ -1,8 +1,8 @@
 # SteemVM EVM Bridge: Specification
 
-**Status:** Draft 6, 24 December 2026. New since draft 5: upgradable contracts (§2.3), a minimum in dollars (§4.2), no maximum limits at launch (§9), and no reward pool. It describes the code on branch `release/v0.0.9a`:
+**Status:** Draft 7, 25 December 2026. New since draft 6: the fixes from the second audit, among them a bridge that starts paused (§12), releases that follow one another (§2.3) and new rules for validator sets (§3.1). It describes the code on branch `release/v0.0.9a`:
 contracts in `contracts/evm-bridge/` (a submodule: <https://github.com/blazeapps007/evm-bridge>), the Go oracle in `oracle/go/evmbridge/`.
-Internal audit on 23 December 2026 (in the contracts repository, `audits/`), with the state of each fix in `FIXES.md` there. The fee contract (§4.1) and everything new in draft 6 were written after that audit. No independent audit. Not on mainnet.
+Internal audits on 23 and 24 December 2026 (in the contracts repository, `audits/`), with the state of each fix in `FIXES.md` there. Nobody has audited the fixes from the second one. No independent audit. Not on mainnet.
 **Phase 1 (`v0.0.9a`):** STEEM, SBD and SHERPA between SteemVM and BNB Chain (56), with contracts on the running v0.0.9 chain.
 Validators can list more tokens from either chain by vote.
 **Phase 2 (`v0.0.9b`):** the SteemVM side moves into the chain, with slashing.
@@ -31,17 +31,17 @@ fee on transfers.
 
 | Chain | Contract | Job | Code size |
 |---|---|---|---|
-| SteemVM | `SvmBridgeCustody` | Holds locked STEEM, SBD, SHERPA, later tokens and all fees, and counts withdrawals. Mints and burns wrapped tokens from BNB. Enforces each cap and daily limit itself. Obeys one controller | 7.0 KB |
-| SteemVM | `SvmBridgeHub` | Transfers, signatures, confirmations, messengers. The controller in phase 1. Holds no funds | 22.1 KB |
-| SteemVM | `SvmBridgeFees` | What sending costs, and who is owed what. Holds no funds | 5.4 KB |
-| SteemVM | `SvmBridgeVotes` | What was proposed, and which votes still count | 7.9 KB |
-| SteemVM | `SvmBridgeTokens` | The token list, and the minimums | 13.8 KB |
-| SteemVM | `SvmBridgeSets` | Bridge keys and validator sets, computed from the staking precompile `0x…0800` | 11.3 KB |
+| SteemVM | `SvmBridgeCustody` | Holds locked STEEM, SBD, SHERPA, later tokens and all fees, and counts withdrawals. Mints and burns wrapped tokens from BNB. Enforces each cap and daily limit itself. Obeys one controller | 7.2 KB |
+| SteemVM | `SvmBridgeHub` | Transfers, signatures, confirmations, messengers. The controller in phase 1. Holds no funds | 22.7 KB |
+| SteemVM | `SvmBridgeFees` | What sending costs, and who is owed what. Holds no funds | 5.6 KB |
+| SteemVM | `SvmBridgeVotes` | What was proposed, and which votes still count | 9.6 KB |
+| SteemVM | `SvmBridgeTokens` | The token list, and the minimums | 14.0 KB |
+| SteemVM | `SvmBridgeSets` | Bridge keys and validator sets, computed from the staking precompile `0x…0800` | 12.3 KB |
 | SteemVM | `SvmBridgeRpcs` | The shared list of BNB RPC addresses | 4.2 KB |
-| BNB | `BridgeMinter` | Checks signatures, mints and burns. Holds no funds | 21.2 KB |
+| BNB | `BridgeMinter` | Checks signatures, mints and burns. Holds no funds | 23.3 KB |
 | BNB | `BridgeVault` | Holds tokens whose home is BNB; empty until one is listed. Also creates the wrapped tokens. `BridgeMinter` is its only controller | 6.9 KB |
 | Both | `WrappedToken` | `wSTEEM` ("SteemVM STEEM"), `wSBD` ("SteemVM Steem Backed Dollars"), `wSHERPA` ("SteemVM Sherpa"); later ones are named "SteemVM " + the listed name. OpenZeppelin 5.7 ERC-20 with permit (the permit label is the name, or the symbol if the name is over 31 bytes). On BNB only `BridgeMinter` mints and burns; on SteemVM only custody. The one contract that can't be upgraded | 3.4 KB |
-| Both | `BridgeProxy` | The fixed address in front of each of the nine contracts above (§2.3) | 1.1 KB |
+| Both | `BridgeProxy` | The fixed address in front of each of the nine contracts above (§2.3) | 1.6 KB |
 
 `SvmBridgeVotes`, `SvmBridgeSets`, `SvmBridgeRpcs` and `SvmBridgeTokens` are separate only because one contract may not exceed 24 KB (24,576 bytes).
 Only the hub can change them, apart from proposing a vote, registering a bridge key and describing a token.
@@ -62,18 +62,18 @@ Anything not listed doesn't exist: no admin withdrawal and no arbitrary call. Up
 | `raiseMessengerFee(id)` | Anyone | Adds the STEEM sent to a waiting transfer's fee |
 | `payOut(minter, number)` | A validator, or the recipient as a backup | Pays a finalized return, once |
 | `start()` | A registered validator, once | Needs 90% of stake registered |
-| `signWithdrawals`, `signSet` | A validator (active or pending set) | Stores signatures |
-| `signAction(number, sig)` | A validator | Votes for a proposal. The same signature is the proof on BNB |
+| `signWithdrawals`, `signSet` | Anyone, with a validator's signature (active or pending set) | Stores signatures. What counts is who signed, not who sends. One that's stored already changes nothing |
+| `signAction(number, sig)` | The same | Votes for a proposal. The same signature is the proof on BNB. So a validator whose bridge key was robbed of its STEEM can still vote to pause, from its operator address |
 | `applyVote(number)` | A validator or listed messenger | Puts a passed vote into effect on SteemVM |
 | `describeRpc(provider, url)` | A validator | Records an address so it can be voted on |
 | `confirmReturns`, `confirmDeliveries`, `confirmActions`, `confirmSetUpdate` | A validator | Reports what happened on BNB |
-| `startSetUpdate()` | A listed messenger; any validator after twice the interval | Weights come from live stake; nobody can supply numbers. Works while paused |
+| `startSetUpdate()` | A listed messenger; any validator after twice the interval, or after an hour if the last one isn't signed (§3.1) | Weights come from live stake; nobody can supply numbers. Works while paused |
 | `registerMessenger()`, `leaveMessenger()` | A validator, for its own operator address | |
 | `dropMessenger(messenger)` | A validator | Only if that messenger's validator is jailed or not bonded |
 | `claimFees(account, asset)` | A validator, the account itself or its payee | Always paid to the account's payee |
 | `retire()` | Gov address | Phase 2 |
 
-**`SvmBridgeVotes`:** `propose(kind, target, value)` (a validator); the rest is for the hub only.
+**`SvmBridgeVotes`:** `propose(kind, target, value)` (a validator, with its bridge key or its operator address); the rest is for the hub only.
 **`SvmBridgeFees`:** `reportFee(fee)` (a validator); `setPayee(payee)` (anyone, for their own fees only; a validator uses its operator key, so a stolen bridge key can't redirect them);
 `setTreasury(next)` (only the treasury itself); the rest is for the hub only. `quote(amount)` tells an app what arrives and what it costs.
 **`SvmBridgeSets`:** `registerBridgeKey(operator, v, r, s)`, sent by the bridge key with the operator's signature.
@@ -90,12 +90,12 @@ Anything not listed doesn't exist: no admin withdrawal and no arbitrary call. Up
 | `deliver`, `updateValidatorSet`, `addToken`, `queueSetting`, `queueUpgrade` | A listed messenger | 7500 |
 | `addMessenger`, `removeMessenger` | A listed messenger, or the messenger it's about | 7500 |
 | `pause` | A listed messenger, or any key in the current validator set | 6700 |
-| `unpause` | A listed messenger | 7500 after the wait, or 9000 at once |
+| `unpause` | A listed messenger | 7500 after the wait, or 9000 at once. With 9000 also while BNB runs, for a pause that never got there |
 | `applySetting(nonce)`, `applySet()`, `applyUpgrade()` | A listed messenger | Already signed; only after their wait |
 
 **`BridgeVault`:** `lock`, `release`, `createWrapped` (`BridgeMinter` only).
 
-**Every `BridgeProxy`:** `upgradeCode(code)` (the hub on SteemVM or `BridgeMinter` on BNB, when a vote passed; on SteemVM also the gov address).
+**Every `BridgeProxy`:** `upgradeCode(code)` (the hub on SteemVM or `BridgeMinter` on BNB, when a vote passed; on SteemVM also the gov address). `proxyRights()` shows who that is.
 Each contract also has `init`, which ran once at deployment, and `onUpgrade`, which runs once per upgrade.
 
 `snapshot(firstReturn, firstDelivery, max, nonces)` returns everything an oracle follows in one request: set, pause state, every
@@ -153,16 +153,19 @@ approvals, open transfers and signatures stay as they are.
 - **Everyone sees it coming.** Every oracle logs a warning each hour until the upgrade takes effect. If the operator doesn't know about it: `bridge pause`.
 - **A pause ends every upgrade proposed before it,** also one already waiting on BNB. Upgrades proposed after the pause work while it lasts, so a broken contract can be repaired.
 - **An upgrade waiting on BNB that SteemVM's validators didn't pass raises the alarm** (§9), and the oracles pause.
-- **Cancel:** `bridge upgrade <contract> cancel` votes for the code in use. On BNB only one upgrade waits at a time; a newer one replaces it.
-- A contract refuses code made for another contract, and an address without code.
-- **Storage may only grow at the end.** `contracts/evm-bridge/check-storage.sh` compares it with the last release.
+- **Cancel:** `bridge upgrade <contract> cancel` votes for the code in use. On BNB only one upgrade waits at a time: a newer one for the same contract replaces it, one for the other contract has to wait.
+- **Releases follow one another.** Every contract's code carries its name and a release number (`bridgePart`, `bridgeRelease`). A contract accepts only code of its own name with the next number, so an old release with a known mistake can't come back. Only the gov address may
+  go back. Ordinary accounts that delegate to such code (EIP-7702) are refused too.
+- **`BridgeMinter` tries its successor first.** After an upgrade of its own code it asks the new code to check a set and to refuse a wrong signature. If that fails, the upgrade fails: nothing else could repair a `BridgeMinter` that no longer knows its validators.
+- **Storage may only grow at the end.** `contracts/evm-bridge/check-storage.sh` compares it with the last release, and also what the stored values mean: the order of enums, the constants and the names of hashed places.
 
 Wrapped tokens can't be upgraded: holders of wSTEEM keep a plain ERC-20 whose rules never change. Only what mints it can.
 
 ## 3. Validators and weights
 
 - **Bridge key.** Each validator registers a separate key, once, signed by its operator key. It signs and reports, so the bridge
-  never shares a transaction sequence with price votes. It can be replaced the same way.
+  never shares a transaction sequence with price votes. It can be replaced the same way. A new key counts in sets made in a later block than its registration.
+- **At most 50 members.** If more validators are bonded, only the 50 with the most stake count, and 7500 is 75% of theirs. A transaction has room for about 90, and anybody can start a validator.
 - **Weights** use the svm.bank algorithm (`oracle/go/multisig/apportion.go`, largest remainder, minimum 1, ties by address), without
   Steem's 40-member limit. The hub computes them on chain.
 - **All bonded validators count, registered or not.** An unregistered one is listed under its operator address. So 7500 always
@@ -173,7 +176,7 @@ Wrapped tokens can't be upgraded: holders of wSTEEM keep a plain ERC-20 whose ru
 
 Needed when a validator joins or leaves, or a weight moves more than 50 points; at most once a day.
 
-1. A messenger calls `startSetUpdate`. The hub computes the new set.
+1. A messenger calls `startSetUpdate`. The hub computes the new set. If the validators don't sign it within an hour, because stake or a key changed right afterwards, any **other** validator may start the next one at once. Whoever started the unsigned one can't start one early for 2 days.
 2. Oracles compute the weights from stake at that block and sign if none differs by more than 50 points: stake can move within the same
    block. The **current** set must sign with 7500.
 3. A messenger calls `updateValidatorSet` on BNB. The set **waits 6 hours** there (suggested value). A pause deletes a waiting set.
@@ -213,7 +216,7 @@ Example for 1,000 STEEM: 999 wSTEEM arrive. Of the 1 STEEM fee, the treasury get
 - **The messenger fee follows the gas price.** Every oracle works out what a delivery costs: gas × BNB's gas price × STEEM per BNB, plus 10%. The gas price is the
   middle answer of all RPC providers, and messengers pay that same price, so the fee covers the gas. The oracle reports it
   on SteemVM when it has moved by more than 10%, or after 12 hours. The fee is the **middle report by weight**, so nobody with less than half the reporting weight can move it far.
-  Reports count for one day, and the fee changes only while validators with 6700 weight have reported; otherwise the last one stays.
+  Reports count for one day, and the fee changes only while validators with 6700 weight have reported; otherwise the last one stays. It at most **doubles per hour**; until it has caught up, the oracles report again each hour.
 - **A transfer that pays less is refused** (`FeeTooLow`). An app should read `quote(amount)` and add a little, in case the fee rises before the transaction lands.
   This also ends free transfers that fill a cap.
 - **Payment is automatic.** Each oracle collects its own validator's fees (STEEM once an hour from 0.1 on, other tokens once a day), and they take turns collecting the treasury's.
@@ -275,7 +278,7 @@ and unpausing are always possible.
 |---|---|---|---|
 | 1 | Pause (6700) | At once, when the vote passes | When carried |
 | 2 | Unpause (`value` = nonce of the latest pause it lifts) | 48 h after the pause, or at once with 9000 | Same |
-| 3, 4 | Cap, daily limit (`target` = asset) | Lower: at once. Raise: 48 h | Same |
+| 3, 4 | Cap, daily limit (`target` = asset). A daily limit can't go below the minimum | Lower: at once. Raise: 48 h | Same |
 | 5 | Minimum transfer | At once | At once |
 | 6, 7 | Add, remove messenger | When confirmed on BNB | At once |
 | 8 | Upgrade a contract on BNB (`target` = contract, `value` = its new code) | — | 48 h; also while paused, if proposed after the pause |
@@ -294,6 +297,9 @@ and unpausing are always possible.
   latest pause, `bridge unpause` reads it there.
 - An old signed action can't undo a newer one: per subject, only higher nonces count.
 - Voting for the code in use cancels a waiting upgrade of that contract, at once.
+- **A pause ends** every waiting vote about a limit's raise, an RPC address to add, the bridge fee, the messengers' balance and an upgrade: whoever passed it may have used stolen keys.
+- **A vote that only BNB can put into effect** (kinds 6 to 9) and that nobody could carry can be proposed again a day after it passed.
+- **A price rule needs a price** that exists now. The waits above are the least the contracts accept on SteemVM and BNB Chain; testnets may use shorter ones.
 - **Oracles approve only messengers joining and leaving on their own.** Everything else needs the operator's command.
 
 ## 7. Messengers
@@ -335,7 +341,7 @@ a little BNB.
 - **What that means:** without a limit, whoever holds keys with 7500 weight can mint any amount on BNB, and can release everything custody holds, until the oracles pause. In drills that took 28 to 42 seconds, and one transaction is enough for any amount.
 - **Alarm.** Every oracle compares both chains. It looks for a delivery SteemVM never requested, more of a token minted than is locked,
   another contract for a token, **a validator set SteemVM never made**, in use or waiting, **new code nobody voted for** waiting on BNB, and an unpause nobody voted for. Three readings in a row must show it.
-  Then the oracle stops signing, stays stopped after a restart, and votes to pause. If its bridge key is empty, it takes the gas from the operator address.
+  Then the oracle stops signing, stays stopped after a restart, and votes to pause. If its bridge key is empty, the operator address proposes and hands the vote in.
 - **After an alarm,** the operator clears it with `bridge clear-alarm`. What was wrong is remembered, so the same things don't raise it again, while anything new does. **Once the bridge is paused,** an
   oracle with an alarm still registers a new bridge key and signs the validator set that brings it in, and nothing else: that's how stolen keys are replaced.
 - **A node that is behind** can't raise it: over 30 seconds behind, the oracle doesn't compare; over 2 minutes, it does nothing. The node must also have made a block since the problem was first seen.
@@ -381,20 +387,23 @@ fee it reads two prices that are already on chain, free and without a key: BNB/U
 or old, it asks the oracle's price source (`ORACLE_PRICE_SOURCE`). Without any price, the validator doesn't report that fee; everything else works.
 
 `steem-oracle-go bridge <command>`: `status`, `address`, `start`, `actions`, `approve`, `pause`, `unpause`, `tokens`,
-`add-token`, `close-token`, `open-token`, `set-cap`, `set-daily-limit`, `set-min`, `set-min-usd`, `set-price-feed`, `set-price-rate`, `set-messenger-balance`, `set-bridge-fee`, `add-rpc`, `remove-rpc`, `upgrade`, `new-key`, `clear-alarm`. `run` starts the
+`add-token`, `close-token`, `open-token`, `set-cap`, `set-daily-limit`, `set-min`, `set-min-usd`, `set-price-feed`, `set-price-rate`, `set-messenger-balance`, `set-bridge-fee`, `add-rpc`, `remove-rpc`, `upgrade`, `new-key`, `clear-alarm`, `verify-deployment`. `run` starts the
 bridge without the Steem oracle, for testnets. `approve` shows the vote and asks before it signs; `--yes` skips the question.
 
 A wrong bridge setting stops only the bridge: the oracle logs it every 10 minutes, and price votes and Steem attestations go on.
 
 ## 12. Deployment
 
-`contracts/evm-bridge/tool` does this for testnets. The deployer keeps no rights.
+`contracts/evm-bridge/tool` does this. It saves after every step, so the same command continues after a failure. The deployer keeps no rights.
 
 1. Deploy the code of the seven SteemVM contracts. Work out all proxy addresses from the deployer's nonces, on both chains, and the tokens the vault will create.
 2. Deploy the seven proxies on SteemVM, the hub last. Each is set up in the same transaction, so nobody can come first. The hub refuses to start unless the other six belong to it, and the token list unless custody has the same tokens and limits.
 3. Validators switch the bridge on; their oracles register keys. At 90% of stake, one validator calls `start`.
 4. On BNB, deploy the code of `BridgeMinter` and the vault, then the vault's proxy and `BridgeMinter`'s with exactly that set and the same tokens. The deployer must not send anything else on BNB before this.
-5. Messengers join, and everyone checks source, code hashes, set and settings before the first transfer.
+5. Publish the addresses with the transactions that created them (`deploy.json`). **Everyone checks them:** `bridge verify-deployment deploy.json` compares each creation transaction with the released code, shows who can replace the code (only the validators),
+   and prints the settings. This matters: a proxy runs what its deployer gives it while it's created, and rights hidden there don't show later.
+6. Messengers join.
+7. **The bridge starts paused.** Validators open it with `bridge unpause`, which takes 9000 weight, or 7500 after 48 hours. That vote is each validator's word that it did the check.
 
 ## 13. Phase 2: `v0.0.9b`
 

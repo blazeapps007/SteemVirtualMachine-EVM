@@ -50,12 +50,25 @@ func finished(a Action) bool {
 		return a.Carried || age > remotePauseLife
 	case KindAddMessenger, KindRemoveMessenger, KindUpgradeRemote, KindAddToken:
 		return a.Carried
-	case KindUnpause, KindSetMinAmount, KindSetTokenOpen:
+	case KindUnpause:
+		return a.Applied && (a.Carried || a.Value.Sign() == 0) // 0 opened a new bridge, which BNB doesn't need to know
+	case KindSetMinAmount, KindSetTokenOpen:
 		return a.Carried && a.Applied
 	case KindSetCap, KindSetDailyLimit: // a raise still has to be finished on BNB after its wait
 		return a.Carried && a.Applied && time.Since(unix(a.PassedAt)) > 8*24*time.Hour
 	}
 	return a.Applied
+}
+
+// replaceable reports whether a vote that only BNB can put into effect passed so long
+// ago without getting there that the same change may be proposed again
+// (SvmBridgeVotes.REPLACE_AFTER): BNB refuses it for good if its own pause came later.
+func replaceable(a Action, now time.Time) bool {
+	switch a.Kind {
+	case KindAddMessenger, KindRemoveMessenger, KindUpgradeRemote, KindAddToken:
+		return a.PassedAt != 0 && !a.Carried && now.After(unix(a.PassedAt).Add(24*time.Hour+time.Minute))
+	}
+	return false
 }
 
 // tooOldForRemote reports whether BNB refuses an action for its age.

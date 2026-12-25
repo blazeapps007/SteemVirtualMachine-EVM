@@ -128,7 +128,9 @@ func (l *feeLoop) report(v *View) error {
 	}
 	last := feeReport{out[0].(*big.Int), out[1].(uint64)}
 	if !reportWanted(last, fee, time.Now()) {
-		return nil
+		if held, err := l.heldDown(); err != nil || !held {
+			return err
+		}
 	}
 	if err := l.hub.Send(l.ctx, &feesABI, l.hub.Fees, "reportFee", fee); err != nil {
 		return err
@@ -136,6 +138,26 @@ func (l *feeLoop) report(v *View) error {
 	l.reportedAt = time.Now()
 	l.log.Info("bridge: reported what a delivery costs", "steem", Units(fee), "steem_per_coin", fmt.Sprintf("%.0f", l.coin), "price_from", l.coinFrom)
 	return nil
+}
+
+// heldDown reports whether the hub's fee still climbs to what was reported: it at most
+// doubles per hour, and only a report moves it.
+func (l *feeLoop) heldDown() (bool, error) {
+	var fee, was *big.Int
+	for _, f := range []struct {
+		name string
+		to   **big.Int
+	}{{"messengerFee", &fee}, {"hourFee", &was}} {
+		var err error
+		if *f.to, err = feesRead[*big.Int](l.ctx, l.hub, f.name); err != nil {
+			return false, err
+		}
+	}
+	since, err := feesRead[uint64](l.ctx, l.hub, "hourStart")
+	if err != nil {
+		return false, err
+	}
+	return was.Sign() > 0 && fee.Cmp(new(big.Int).Lsh(was, 1)) == 0 && time.Since(unix(since)) > time.Hour+5*time.Second, nil
 }
 
 func reportWanted(last feeReport, fee *big.Int, now time.Time) bool {
