@@ -59,7 +59,7 @@ type digestVector struct {
 	Asset          uint32           `json:"asset"`
 	To             common.Address   `json:"to"`
 	Amount         string           `json:"amount"`
-	Nonce          uint64           `json:"nonce"`
+	Nonce          uint64           `json:"nonce,string"`
 	Kind           uint8            `json:"kind"`
 	SetSigners     []common.Address `json:"setSigners"`
 	SetWeights     []uint16         `json:"setWeights"`
@@ -118,7 +118,7 @@ func buildVectors(t *testing.T) vectors {
 	d := digestVector{
 		PrivateKey: pk, Signer: crypto.PubkeyToAddress(key.PublicKey), RemoteChainID: 56, Minter: addr(100),
 		LocalChainID: 81630, Hub: addr(101), ID: "7", Asset: AssetSBD, To: addr(102), Amount: "1234567890000000000001",
-		Nonce: 9, Kind: KindSetCap, SetSigners: v.Apportion[2].SortedSigners, SetWeights: v.Apportion[2].Weights,
+		Nonce: 1_800_000_000<<32 | 9, Kind: KindSetCap, SetSigners: v.Apportion[2].SortedSigners, SetWeights: v.Apportion[2].Weights,
 	}
 	amount, _ := new(big.Int).SetString(d.Amount, 10)
 	set := ValidatorSet{d.Nonce, d.SetSigners, d.SetWeights}

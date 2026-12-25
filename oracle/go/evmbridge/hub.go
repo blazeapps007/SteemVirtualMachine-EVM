@@ -152,6 +152,11 @@ func (v *View) started() bool { return v.ActiveHash != common.Hash{} }
 // member reports whether signer counts in the active set.
 func (v *View) member(signer common.Address) bool { return v.Active.weightOf(signer) > 0 }
 
+// hasNext reports whether the pending set is the one after the active set.
+func (v *View) hasNext() bool {
+	return numberOf(v.Pending.Nonce) == numberOf(v.Active.Nonce)+1
+}
+
 // canSign also includes the set waiting to be confirmed.
 func (v *View) canSign(signer common.Address) bool {
 	return v.member(signer) || v.Pending.weightOf(signer) > 0

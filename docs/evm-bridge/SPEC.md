@@ -1,6 +1,6 @@
 # SteemVM EVM Bridge: Specification
 
-**Status:** Draft 7, 25 December 2026. New since draft 6: the fixes from the second audit, among them a bridge that starts paused (§12), releases that follow one another (§2.3) and new rules for validator sets (§3.1). It describes the code on branch `release/v0.0.9a`:
+**Status:** Draft 8, 25 December 2026. New since draft 7: two thirds of the weight can replace the validator set on BNB after 28 days, a set signed by 90% survives a pause, and a set's number contains the time it was made (§3.1). It describes the code on branch `release/v0.0.9a`:
 contracts in `contracts/evm-bridge/` (a submodule: <https://github.com/blazeapps007/evm-bridge>), the Go oracle in `oracle/go/evmbridge/`.
 Internal audits on 23 and 24 December 2026 (in the contracts repository, `audits/`), with the state of each fix in `FIXES.md` there. Nobody has audited the fixes from the second one. No independent audit. Not on mainnet.
 **Phase 1 (`v0.0.9a`):** STEEM, SBD and SHERPA between SteemVM and BNB Chain (56), with contracts on the running v0.0.9 chain.
@@ -16,7 +16,7 @@ Validators can list more tokens from either chain by vote.
   releases the original.
 - **Only listed tokens** can cross. The list starts with those three, and only a validator vote (7500) changes it.
 - **Validators sign, messengers deliver.** Every signature is stored on SteemVM.
-- Validator weights follow stake. They sum to 10000, and **7500** is needed for everything except pausing (**6700**).
+- Validator weights follow stake. They sum to 10000, and **7500** is needed for everything except pausing (**6700**). Two thirds (**6667**) can also replace the validator set on BNB, but only after 28 days (§3.1).
 - **No owner keys, no guardians.** Settings and the contracts' code change only by validator vote.
 - Messengers (called relayers in earlier drafts) are validators that switched that on. They carry signed messages from SteemVM to BNB Chain.
   They are listed in the contracts and earn fees.
@@ -32,13 +32,13 @@ fee on transfers.
 | Chain | Contract | Job | Code size |
 |---|---|---|---|
 | SteemVM | `SvmBridgeCustody` | Holds locked STEEM, SBD, SHERPA, later tokens and all fees, and counts withdrawals. Mints and burns wrapped tokens from BNB. Enforces each cap and daily limit itself. Obeys one controller | 7.2 KB |
-| SteemVM | `SvmBridgeHub` | Transfers, signatures, confirmations, messengers. The controller in phase 1. Holds no funds | 22.7 KB |
+| SteemVM | `SvmBridgeHub` | Transfers, signatures, confirmations, messengers. The controller in phase 1. Holds no funds | 23.0 KB |
 | SteemVM | `SvmBridgeFees` | What sending costs, and who is owed what. Holds no funds | 5.6 KB |
 | SteemVM | `SvmBridgeVotes` | What was proposed, and which votes still count | 9.6 KB |
 | SteemVM | `SvmBridgeTokens` | The token list, and the minimums | 14.0 KB |
-| SteemVM | `SvmBridgeSets` | Bridge keys and validator sets, computed from the staking precompile `0x…0800` | 12.3 KB |
+| SteemVM | `SvmBridgeSets` | Bridge keys and validator sets, computed from the staking precompile `0x…0800` | 12.4 KB |
 | SteemVM | `SvmBridgeRpcs` | The shared list of BNB RPC addresses | 4.2 KB |
-| BNB | `BridgeMinter` | Checks signatures, mints and burns. Holds no funds | 23.3 KB |
+| BNB | `BridgeMinter` | Checks signatures, mints and burns. Holds no funds | 23.4 KB |
 | BNB | `BridgeVault` | Holds tokens whose home is BNB; empty until one is listed. Also creates the wrapped tokens. `BridgeMinter` is its only controller | 6.9 KB |
 | Both | `WrappedToken` | `wSTEEM` ("SteemVM STEEM"), `wSBD` ("SteemVM Steem Backed Dollars"), `wSHERPA` ("SteemVM Sherpa"); later ones are named "SteemVM " + the listed name. OpenZeppelin 5.7 ERC-20 with permit (the permit label is the name, or the symbol if the name is over 31 bytes). On BNB only `BridgeMinter` mints and burns; on SteemVM only custody. The one contract that can't be upgraded | 3.4 KB |
 | Both | `BridgeProxy` | The fixed address in front of each of the nine contracts above (§2.3) | 1.6 KB |
@@ -87,7 +87,8 @@ Anything not listed doesn't exist: no admin withdrawal and no arbitrary call. Up
 |---|---|---|
 | `returnTokens(asset, amount, svmRecipient)` | **Anyone.** Burns the caller's own wrapped tokens | — |
 | `depositTokens(asset, amount, svmRecipient)` | **Anyone.** Locks the caller's own tokens; only for tokens whose home is BNB. First approve the **vault** | — |
-| `deliver`, `updateValidatorSet`, `addToken`, `queueSetting`, `queueUpgrade` | A listed messenger | 7500 |
+| `deliver`, `addToken`, `queueSetting`, `queueUpgrade` | A listed messenger | 7500 |
+| `updateValidatorSet` | A listed messenger | 6667, 7500 or 9000. That decides how long the set waits and whether a pause stops it (§3.1) |
 | `addMessenger`, `removeMessenger` | A listed messenger, or the messenger it's about | 7500 |
 | `pause` | A listed messenger, or any key in the current validator set | 6700 |
 | `unpause` | A listed messenger | 7500 after the wait, or 9000 at once. With 9000 also while BNB runs, for a pause that never got there |
@@ -178,16 +179,33 @@ Needed when a validator joins or leaves, or a weight moves more than 50 points; 
 
 1. A messenger calls `startSetUpdate`. The hub computes the new set. If the validators don't sign it within an hour, because stake or a key changed right afterwards, any **other** validator may start the next one at once. Whoever started the unsigned one can't start one early for 2 days.
 2. Oracles compute the weights from stake at that block and sign if none differs by more than 50 points: stake can move within the same
-   block. The **current** set must sign with 7500.
-3. A messenger calls `updateValidatorSet` on BNB. The set **waits 6 hours** there (suggested value). A pause deletes a waiting set.
+   block. The **current** set signs.
+3. A messenger calls `updateValidatorSet` on BNB, where the set waits. How long depends on the weight that signed it:
+
+   | Weight | Wait | A pause |
+   |---|---|---|
+   | 9000 (90%) | 6 hours (suggested value) | doesn't stop it |
+   | 7500 (75%) | 6 hours | deletes it |
+   | 6667 (two thirds) | 28 days | deletes it |
+
+   Only a set with more weight takes the place of the one that waits, or with 9000 also one that was made later. More signatures for the same set can only shorten its wait. BNB refuses a set 14 days after it was made.
 4. A messenger calls `applySet`.
 5. Oracles confirm it once final. Either the old or the new set can confirm, so a handover can't get stuck when over 25% left, but only a
-   set the old one signed with 7500.
+   set the old one signed with 6667. With less than 7500, SteemVM also accepts it only 28 days after it was made.
 
 **Why the wait:** whoever steals keys with 7500 weight could otherwise install a set of its own at once, and the validators could never pause BNB
 again. Now their oracles see a set SteemVM never made, and pause (§9).
 
+**Why two thirds are enough after 28 days:** without that, validators with over 25% who are gone for good would lock the bridge, and nobody could repair BNB's side. All that time everyone can see the set, 67% can stop it with a pause, and a set
+signed by 75% takes its place. While it waits, nothing else reaches 7500, so transfers stand still. The set follows live stake: validators that left or are jailed drop out of it. **One with over 25% that stays bonded and only refuses to sign for the bridge stays in it,** and still has to be dealt with by a chain upgrade on SteemVM's side.
+
+**Why a pause doesn't stop a set signed by 90%:** a thief with 67 to 89% of the keys could otherwise delete the owners' new set again and again. The owners still have their keys too, so they can reach 90%. A thief with 90% has that advantage as well.
+
 Set updates **work while paused**, so stolen bridge keys can be replaced: register new keys, update the set, then unpause.
+
+**A set's number** (`nonce`) is `createdAt << 32 | number`, like a vote's (§6). The numbers follow each other without gaps, on both chains.
+
+**When messengers carry it:** at once with 9000, 10 minutes after it reached 7500, and an hour after it was made with 6667.
 
 ## 4. SteemVM to BNB
 
@@ -346,16 +364,20 @@ a little BNB.
   oracle with an alarm still registers a new bridge key and signs the validator set that brings it in, and nothing else: that's how stolen keys are replaced.
 - **A node that is behind** can't raise it: over 30 seconds behind, the oracle doesn't compare; over 2 minutes, it does nothing. The node must also have made a block since the problem was first seen.
 - **Replacing a bridge key:** `bridge new-key`, send the new address about 1 STEEM, restart the oracle. The old key stays in `ORACLE_STATE_DIR` and signs only the update that replaces it, and a pause.
-- **Pausing** stops new transfers both ways, deliveries, payouts and raises, and deletes a waiting validator set and a waiting upgrade. Signatures, confirmations, new set
-  updates and new upgrades go on.
+- **Pausing** stops new transfers both ways, deliveries, payouts and raises, and deletes a waiting upgrade and a waiting validator set. Signatures, confirmations, new set
+  updates and new upgrades go on. A set signed by 90% stays.
 
 | Attack | Result |
 |---|---|
-| Bridge keys with 7500 weight stolen | The thief can mint and release until the oracles pause, 28 to 42 seconds in drills, with **no limit on the amount** unless validators set one. It can't unpause for 48 hours. Its own validator set must wait 6 hours and its own code 48 hours, and the pause deletes both |
+| Bridge keys with 7500 weight stolen | The thief can mint and release until the oracles pause, 28 to 42 seconds in drills, with **no limit on the amount** unless validators set one. It can't unpause for 48 hours. Its own validator set must wait 6 hours and its own code 48 hours, and the pause deletes both. If a messenger works with it, it can send its set again, but the owners' set, signed by 90%, takes that place |
+| Bridge keys with 9000 weight stolen | As above, but no pause deletes its set. The owners have 6 hours to send one that was made later, signed by 90% too |
 | The same thief uses up withdrawal numbers with tiny deliveries | Possible until the pause. The locked funds stay in custody, for a chain upgrade to return |
 | One validator floods the votes | Ten proposals, then one every 2.4 hours; pauses still work |
 | Validators with 7500 weight collude, or their servers are taken over | Not stopped. They can also replace the code. A chain upgrade can still save what's locked on SteemVM |
 | Someone deploys harmful code and asks validators to vote for it | Oracles refuse code that isn't in their release |
+| Validators with two thirds collude | They can replace the set on BNB, but only after 28 days in public. With over 25%, they can also hold back transfers all that time, the way home too |
+| Validators with over 25% are gone for good | Nothing reaches 7500. The others replace the set after 28 days (§3.1) |
+| Validators above 33% refuse to sign | The bridge stands still, also for a new set |
 | Validators above 33% refuse to pause | The pause fails |
 | Someone fills a cap with transfers, if there is one | Possible, but it needs funds for the whole cap, and every transfer pays both fees |
 | One provider or validator reports a wild gas price | Hardly moves the messenger fee: the middle report counts |
@@ -373,7 +395,7 @@ Action(uint256 nonce,uint8 kind,address target,uint256 value)
 RegisterBridgeKey(address operator,address bridgeKey,uint256 nonce)
 ```
 
-`v` is 27 or 28 and `s` is in the lower half. The stored set hash is `keccak256(abi.encode(nonce, signers, weights))`; signers ascend.
+`v` is 27 or 28 and `s` is in the lower half. In both nonces that go to BNB, the upper half is the time SteemVM made it. The stored set hash is `keccak256(abi.encode(nonce, signers, weights))`; signers ascend.
 On BNB, signatures carry the signer's index and must ascend. An RPC address's id is `keccak256(abi.encode(provider, url))`.
 A token's hash is `keccak256(abi.encode(token))`, one struct with `uint64 chainId, address token, uint8 decimals, string name, string symbol,
 uint256 cap, uint256 dailyLimit, uint256 minAmount`; its action's `target` is the token's number as an address.

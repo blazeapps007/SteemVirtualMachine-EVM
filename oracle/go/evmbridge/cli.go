@@ -568,9 +568,9 @@ func status(ctx context.Context, cfg Config, h *Hub, out io.Writer) error {
 		old := crypto.PubkeyToAddress(cfg.OldKey.PublicKey)
 		fmt.Fprintf(out, "the bridge key before it, %s, has weight %d\n", old, v.Active.weightOf(old))
 	}
-	fmt.Fprintf(out, "validator set %d", v.Active.Nonce)
-	if v.Pending.Nonce > v.Active.Nonce {
-		fmt.Fprintf(out, " (set %d is waiting)", v.Pending.Nonce)
+	fmt.Fprintf(out, "validator set %d", numberOf(v.Active.Nonce))
+	if v.hasNext() {
+		fmt.Fprintf(out, " (set %d is waiting)", numberOf(v.Pending.Nonce))
 	}
 	fmt.Fprintln(out)
 	for i, op := range v.Active.Operators {
@@ -606,15 +606,17 @@ func status(ctx context.Context, cfg Config, h *Hub, out io.Writer) error {
 		return err
 	}
 	s := a.States[0]
-	fmt.Fprintf(out, "chain %d (from %s): set %d, paused %t\n", h.RemoteChainID, strings.Join(names, " and "), s.SetNonce, s.Paused)
+	fmt.Fprintf(out, "chain %d (from %s): set %d, paused %t\n", h.RemoteChainID, strings.Join(names, " and "), numberOf(s.SetNonce), s.Paused)
 	if s.Next.ReadyAt != 0 {
-		note := ""
+		note := map[uint8]string{setSlow: ", signed by two thirds: a pause stops it", setStrong: ", signed by 90%: a pause doesn't stop it"}[s.Next.Level]
 		if set, err := h.Set(ctx, s.Next.Hash); err != nil {
 			return err
+		} else if set.Nonce == 0 && s.Next.Level >= setStrong {
+			note += ". STEEMVM NEVER MADE IT: only a new set signed by 90% can take its place"
 		} else if set.Nonce == 0 {
-			note = ". STEEMVM NEVER MADE IT: vote to pause"
+			note += ". STEEMVM NEVER MADE IT: vote to pause"
 		}
-		fmt.Fprintf(out, "  set %d takes effect there after %s%s\n", s.Next.Nonce, unix(s.Next.ReadyAt).UTC().Format(time.DateTime+" MST"), note)
+		fmt.Fprintf(out, "  set %d takes effect there after %s%s\n", numberOf(s.Next.Nonce), clock(s.Next.ReadyAt), note)
 	}
 	if u := s.Upgrade; u.ReadyAt != 0 {
 		note := ""

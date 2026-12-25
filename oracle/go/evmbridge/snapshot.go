@@ -49,6 +49,7 @@ type nextSet struct {
 	Nonce   uint64
 	ReadyAt uint64 // 0 = nothing waits
 	Carrier common.Address
+	Level   uint8 // how much weight signed it
 }
 
 // nextUpgrade is new code BNB accepted that waits to take effect.

@@ -621,7 +621,7 @@ func TestReadRemote(t *testing.T) {
 	c, err := ethclient.Dial(url)
 	require.NoError(t, err)
 	want := minterSnapshot{SetNonce: 4, SetBlock: 90, SetCarrier: addr(1), SetHash: [32]byte{4},
-		NextSet: nextSet{Hash: [32]byte{5}, Nonce: 5, ReadyAt: 77, Carrier: addr(2)}, Paused: true, PausedAt: 66, LastPause: big.NewInt(1 << 40),
+		NextSet: nextSet{Hash: [32]byte{5}, Nonce: 5, ReadyAt: 77, Carrier: addr(2), Level: 3}, Paused: true, PausedAt: 66, LastPause: big.NewInt(1 << 40),
 		NextUpgrade: minterUpgrade{big.NewInt(1<<41 | 3), addr(3), 88, addr(4)}, Assets: []assetState{{1, addr(5), big.NewInt(6)}},
 		Returned: []Return{ret(1, 9)}, Deliveries: []Delivery{{big.NewInt(3), 1, addr(6), addr(7), 8, big.NewInt(9)}}}
 	f.constant(minterABI, "snapshot", want)

@@ -310,8 +310,10 @@ func (l *messengerLoop) startSetUpdate(s messengerView) error {
 	if h == nil || !l.due("start set") {
 		return nil
 	}
-	if b := s.bnb; b != nil && s.bnbOf == l.v.Minter && (b.Next.ReadyAt != 0 || b.SetHash != l.v.ActiveHash) {
-		return nil // the last one is still on its way
+	if b := s.bnb; b != nil && s.bnbOf == l.v.Minter {
+		if onItsWay, err := setOnItsWay(l.v, b, l.known); err != nil || onItsWay {
+			return err
+		}
 	}
 	needed, err := setsRead[bool](l.ctx, l.hub, "updateNeeded")
 	if err != nil {
@@ -345,7 +347,7 @@ func (l *messengerLoop) startSetUpdate(s messengerView) error {
 	if l.setSince.After(from) {
 		from = l.setSince
 	}
-	if who, left := turn(rank(l.v.Active.Signers, fmt.Sprintf("start set %d", l.v.Active.Nonce+1)), from, time.Now(), l.cfg.Turn); who != h.Self || left <= l.cfg.Turn/3 {
+	if who, left := turn(rank(l.v.Active.Signers, fmt.Sprintf("start set %d", numberOf(l.v.Active.Nonce)+1)), from, time.Now(), l.cfg.Turn); who != h.Self || left <= l.cfg.Turn/3 {
 		return nil
 	}
 	if err := h.Send(l.ctx, &hubABI, h.Addr, "startSetUpdate"); err != nil {
@@ -364,12 +366,16 @@ func (l *messengerLoop) startSetUpdate(s messengerView) error {
 // others don't sign it: stake or keys changed again right after it was made. Zero if
 // they did sign, or if this validator has to wait like for any other update.
 func (l *messengerLoop) unsignedSet() (time.Time, error) {
-	if l.v.Pending.Nonce != l.v.Active.Nonce+1 {
+	if !l.v.hasNext() {
 		return time.Time{}, nil
 	}
-	_, _, signedAt, err := l.hub.Signatures(l.ctx, Digest(l.v.Domain, HashSet(l.v.Pending.set())))
-	if err != nil || signedAt != 0 {
+	digest := Digest(l.v.Domain, HashSet(l.v.Pending.set()))
+	who, sigs, _, err := l.hub.Signatures(l.ctx, digest)
+	if err != nil {
 		return time.Time{}, err
+	}
+	if _, weight := collectSigs(l.v.Active, digest, who, sigs, TotalWeight); setLevel(weight) != 0 {
+		return time.Time{}, nil // two thirds are enough, after a longer wait on BNB
 	}
 	starter, err := setsRead[common.Address](l.ctx, l.hub, "starter")
 	if err != nil || starter == l.operator {
@@ -624,12 +630,20 @@ func (l *messengerLoop) jobs(me MessengerInfo, s messengerView, alarmed bool) ([
 // nextSetJob brings the next validator set to BNB, or into effect there.
 func (l *messengerLoop) nextSetJob(s messengerView) (*job, error) {
 	if s.bnb != nil && s.bnbOf == l.v.Minter && s.bnb.Next.ReadyAt != 0 {
-		return l.applySetJob(s.bnb.Next)
+		if j, err := l.applySetJob(s.bnb.Next); j != nil || err != nil {
+			return j, err
+		}
 	}
-	if l.v.Pending.Nonce == l.v.Active.Nonce+1 {
+	if l.v.hasNext() {
 		return l.setJob()
 	}
 	return nil, nil //nolint:nilnil // nothing to do
+}
+
+// known reports whether the hub made a validator set.
+func (l *messengerLoop) known(h common.Hash) (bool, error) {
+	set, err := l.hub.Set(l.ctx, h)
+	return set.Nonce != 0, err
 }
 
 // signed collects the signatures for a message, in the form BNB wants.
@@ -697,20 +711,28 @@ func deliveredBy(ctx context.Context, c *ethclient.Client, minter common.Address
 }
 
 func (l *messengerLoop) setJob() (*job, error) {
-	next := l.v.Pending.set()
+	hash, pending := l.v.PendingHash, l.v.Pending
+	next := pending.set()
 	h := HashSet(next)
-	_, _, at, err := l.hub.Signatures(l.ctx, Digest(l.v.Domain, h))
-	if err != nil || at == 0 {
+	digest := Digest(l.v.Domain, h)
+	who, all, at, err := l.hub.Signatures(l.ctx, digest)
+	if err != nil {
 		return nil, err
 	}
+	sigs, weight := collectSigs(l.set, digest, who, all, StrongSet)
+	level := setLevel(weight)
+	since := carrySetFrom(level, pending.CreatedAt, at)
+	if level == 0 || time.Now().Before(since) || tooOldSet(next.Nonce, time.Now()) {
+		return nil, nil
+	}
 	return &job{
-		key: "set " + l.v.PendingHash.Hex(), since: unix(at), what: fmt.Sprintf("validator set %d", next.Nonce),
+		key: fmt.Sprintf("set %s %d", hash, level), since: since, what: fmt.Sprintf("validator set %d, signed by %d%%", numberOf(next.Nonce), weight/100),
 		needed: func(ctx context.Context, c *ethclient.Client) (bool, common.Address, error) {
 			n, err := read1[uint64](ctx, c, &minterABI, l.v.Minter, nil, "setNonce")
 			if err != nil {
 				return false, common.Address{}, err
 			}
-			if n >= next.Nonce {
+			if numberOf(n) >= numberOf(next.Nonce) {
 				who, err := read1[common.Address](ctx, c, &minterABI, l.v.Minter, nil, "setCarrier")
 				return false, who, err
 			}
@@ -718,14 +740,17 @@ func (l *messengerLoop) setJob() (*job, error) {
 			if err != nil {
 				return false, common.Address{}, err
 			}
-			// One that waits already comes first, whichever it is.
-			return q.ReadyAt == 0, q.Carrier, nil
+			paused, err := read1[bool](ctx, c, &minterABI, l.v.Minter, nil, "paused")
+			if err != nil {
+				return false, common.Address{}, err
+			}
+			waiting, err := l.hub.Set(ctx, q.Hash)
+			if err != nil {
+				return false, common.Address{}, err
+			}
+			return replacesSet(q, hash, next.Nonce, level, keepsSet(waiting, pending, paused), paused), q.Carrier, nil
 		},
 		pack: func() ([]byte, error) {
-			sigs, err := l.signed(h, Threshold)
-			if err != nil {
-				return nil, err
-			}
 			return minterABI.Pack("updateValidatorSet", next, l.set.set(), sigs)
 		},
 	}, nil
@@ -736,7 +761,7 @@ func readNext(ctx context.Context, c *ethclient.Client, minter common.Address) (
 	if err != nil {
 		return nextSet{}, err
 	}
-	return nextSet{out[0].([32]byte), out[1].(uint64), out[2].(uint64), out[3].(common.Address)}, nil
+	return nextSet{out[0].([32]byte), out[1].(uint64), out[2].(uint64), out[3].(common.Address), out[4].(uint8)}, nil
 }
 
 // applySetJob puts the validator set that waits on BNB into effect once its time
@@ -751,7 +776,7 @@ func (l *messengerLoop) applySetJob(next nextSet) (*job, error) {
 		return nil, err
 	}
 	return &job{
-		key: "apply set " + common.Hash(next.Hash).Hex(), since: ready, what: fmt.Sprintf("validator set %d after its wait", next.Nonce),
+		key: "apply set " + common.Hash(next.Hash).Hex(), since: ready, what: fmt.Sprintf("validator set %d after its wait", numberOf(next.Nonce)),
 		needed: func(ctx context.Context, c *ethclient.Client) (bool, common.Address, error) {
 			q, err := readNext(ctx, c, l.v.Minter)
 			return q.ReadyAt != 0 && q.Hash == next.Hash, common.Address{}, err
@@ -1149,7 +1174,7 @@ func (l *messengerLoop) refreshSet(urgent bool) error {
 		if err != nil {
 			return err
 		}
-		if set.Nonce > best.Nonce {
+		if numberOf(set.Nonce) > numberOf(best.Nonce) {
 			best, l.remoteSet = set, h
 		}
 	}

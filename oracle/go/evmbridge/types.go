@@ -28,6 +28,8 @@ const (
 	TotalWeight          = 10000
 	Threshold            = 7500
 	PauseThreshold       = 6700
+	SlowSet              = 6667 // two thirds may replace the validator set on BNB, after 28 days
+	StrongSet            = 9000 // a waiting set with this much behind it survives a pause
 	FastUnpauseWeight    = 9000
 	WeightTolerance      = 50
 	AssetSTEEM           = uint32(0)

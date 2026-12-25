@@ -484,7 +484,7 @@ func (r *Runner) signWithdrawals(ctx context.Context) error {
 func (r *Runner) signSet(ctx context.Context) error {
 	v := r.view
 	key := "set " + v.Minter.Hex() + v.PendingHash.Hex()
-	if v.PendingHash == (common.Hash{}) || v.Pending.Nonce != v.Active.Nonce+1 || !r.todo(key) {
+	if !v.hasNext() || !r.todo(key) {
 		return nil
 	}
 	h := r.voter(v) // only the active set's signatures count
@@ -493,14 +493,14 @@ func (r *Runner) signSet(ctx context.Context) error {
 	}
 	if err := r.checkSet(ctx, v.Pending); err != nil {
 		r.fail(key, 30*time.Second)
-		return fmt.Errorf("not signing set %d: %w", v.Pending.Nonce, err)
+		return fmt.Errorf("not signing set %d: %w", numberOf(v.Pending.Nonce), err)
 	}
 	sig, err := SignDigest(h.key, Digest(v.Domain, HashSet(v.Pending.set())))
 	if err != nil {
 		return err
 	}
 	return r.report(key, h.Send(ctx, &hubABI, r.hub.Addr, "signSet", [32]byte(v.PendingHash), sig),
-		"bridge: signed a validator-set update", "nonce", v.Pending.Nonce)
+		"bridge: signed a validator-set update", "set", numberOf(v.Pending.Nonce))
 }
 
 func (r *Runner) checkSet(ctx context.Context, s SetData) error {
@@ -600,6 +600,7 @@ func (r *Runner) upgradeEnded(u nextUpgrade, v *View, actions map[uint64]Action)
 	return u.Nonce>>32 <= v.PausedAt || replaced(numberOf(u.Nonce), a, actions)
 }
 
+func clock(t uint64) string   { return unix(t).UTC().Format(time.DateTime + " MST") }
 func unix(t uint64) time.Time { return time.Unix(int64(t), 0) } //nolint:gosec // block times fit
 
 // signActions approves messengers joining and leaving. Everything else (tokens,
@@ -885,7 +886,14 @@ func (r *Runner) checkHealth(ctx context.Context, t *track, a *agreed) error {
 		}
 		if queued {
 			next := common.Hash(b.Next.Hash)
-			problems["next set "+next.Hex()] = problem{Why: fmt.Sprintf("the validator set %s waits on BNB, which SteemVM never made", next)}
+			why := fmt.Sprintf("the validator set %s waits on BNB, which SteemVM never made", next)
+			if b.Next.Level >= setStrong {
+				why += ". 90% signed it, so a pause doesn't stop it: replace the bridge keys with a new set before " + clock(b.Next.ReadyAt)
+			}
+			problems["next set "+next.Hex()] = problem{Why: why}
+		} else if b.Next.Level == setSlow {
+			r.logEvery("slow set", time.Hour, "BRIDGE: only two thirds signed the validator set that waits on BNB",
+				fmt.Errorf("set %d takes effect there on %s; a pause stops it", numberOf(b.Next.Nonce), clock(b.Next.ReadyAt)))
 		}
 		if strange, err := strangeUpgrade(b, r.vote(ctx)); err != nil {
 			return err
@@ -961,6 +969,7 @@ func (r *Runner) votePause(ctx context.Context) error {
 		if _, strange, err = strangeSet(b, r.knownSet(ctx)); err != nil {
 			return err
 		}
+		strange = strange && b.Next.Level < setStrong // no pause stops that one, only the validators' own set
 		code, err := strangeUpgrade(b, r.vote(ctx))
 		if err != nil {
 			return err
@@ -1009,7 +1018,7 @@ func (r *Runner) confirmSet(ctx context.Context) error {
 		return nil
 	}
 	s := t.last.Set
-	if s.SetNonce != r.view.Active.Nonce+1 {
+	if numberOf(s.SetNonce) != numberOf(r.view.Active.Nonce)+1 {
 		return nil
 	}
 	key := "confirm set " + s.SetHash.Hex()
@@ -1021,7 +1030,7 @@ func (r *Runner) confirmSet(ctx context.Context) error {
 		return nil
 	}
 	return r.report(key, err,
-		"bridge: confirmed the new validator set on BNB", "nonce", s.SetNonce)
+		"bridge: confirmed the new validator set on BNB", "set", numberOf(s.SetNonce))
 }
 
 func (r *Runner) confirmReturns(ctx context.Context) error {

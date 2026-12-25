@@ -29,8 +29,15 @@ func TestUnsignedSetIsReplaced(t *testing.T) {
 	f.estimate = 200_000
 	created := ago(2 * time.Hour)
 	r.view.Pending = SetData{Nonce: 2, CreatedAt: created, Signers: []common.Address{r.hub.Self}, Weights: []uint16{TotalWeight}}
-	signedAt, starter, barred := uint64(0), addr(77), new(big.Int)
-	f.view(hubABI, "signaturesOf", func([]any) []any { return []any{[]common.Address{}, []Sig{}, signedAt} })
+	sig, err := SignDigest(r.hub.key, Digest(r.view.Domain, HashSet(r.view.Pending.set())))
+	require.NoError(t, err)
+	signed, starter, barred := false, addr(77), new(big.Int)
+	f.view(hubABI, "signaturesOf", func([]any) []any {
+		if signed {
+			return []any{[]common.Address{r.hub.Self}, []Sig{sig}, uint64(0)}
+		}
+		return []any{[]common.Address{}, []Sig{}, uint64(0)}
+	})
 	f.view(setsABI, "starter", func([]any) []any { return []any{starter} })
 	f.view(setsABI, "barredUntil", func([]any) []any { return []any{barred} })
 	f.constant(setsABI, "updateNeeded", true)
@@ -45,9 +52,16 @@ func TestUnsignedSetIsReplaced(t *testing.T) {
 		return len(f.sent)
 	}
 	require.Equal(t, 1, try())
-	signedAt = created
-	require.Zero(t, try(), "signed: it's on its way")
-	signedAt, starter = 0, r.operator
+	signed = true
+	all := r.view.Active
+	for weight, enough := range map[uint16]bool{SlowSet - 1: false, SlowSet: true} {
+		r.view.Active.Signers, r.view.Active.Weights = []common.Address{r.hub.Self, addr(5)}, []uint16{weight, TotalWeight - weight}
+		from, err := plainLoop(r).unsignedSet()
+		require.NoError(t, err)
+		require.Equal(t, enough, from.IsZero(), "two thirds signed: it's on its way")
+	}
+	r.view.Active = all
+	signed, starter = false, r.operator
 	require.Zero(t, try(), "its starter waits a day")
 	starter, barred = addr(77), new(big.Int).SetUint64(ago(-time.Hour))
 	require.Zero(t, try(), "it started one like that before")

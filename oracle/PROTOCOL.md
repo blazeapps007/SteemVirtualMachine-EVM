@@ -604,7 +604,7 @@ language must do exactly the same way:
   | Item | Name | Start |
   |---|---|---|
   | Withdrawal | `deliver <minter> <id>` | when it first reached 7500 (`signaturesOf`) |
-  | Validator set | `set <set hash>` | the same |
+  | Validator set | `set <set hash> <level>` (1 with 6667, 2 with 7500, 3 with 9000) | level 3: when it first reached 7500; level 2: 10 minutes later; level 1: an hour after `createdAt` |
   | Action | `action <minter> <number>` | `passedAt` |
   | End of a wait on BNB | `apply <minter> <number>`; for a validator set `apply set <set hash>` | `readyAt` + 5 s |
 
@@ -619,7 +619,14 @@ language must do exactly the same way:
 - **Votes only BNB puts into effect** (add or remove a messenger or token, upgrade there): if one passed more than a day ago and was never carried, propose the same again instead of signing the old one.
   While BNB's waiting upgrade is for the other contract, don't send one. An unpause with the value 0 opened a new bridge and isn't carried. With 9000 weight, an unpause is also carried while BNB runs, if BNB's `lifted` is lower and the pause it names
   is less than 2 days old.
-- **An unsigned validator set:** if the pending set has no 7500 weight of signatures an hour after `createdAt`, start another one, unless this operator is `starter` or `barredUntil` hasn't passed.
+- **A validator set's nonce** is `createdAt << 32 | number`. Compare only the lower 32 bits when you ask which set comes next. Send up to 9000 weight of signatures, not just 7500.
+- **A set already waits on BNB** (`nextSet`, with its `level`): send the hub's pending set only if nothing waits, or
+  - it's the same set and yours has a higher level, if the waiting one has level 1 or BNB is paused;
+  - the waiting one has level 1 and yours a higher one;
+  - the hub never made the waiting one, or BNB is paused and the two differ by a member or more than 50 points, and yours has a higher level, or level 3 and the higher nonce.
+- **While a set waits,** start no other one, unless the waiting one has level 1, the hub never made it, or the bridge is paused. Warn every hour about a waiting set with level 1.
+- **A strange set with level 3** raises the alarm but is no reason to pause again: a pause doesn't delete it.
+- **An unsigned validator set:** if the pending set has no 6667 weight of signatures an hour after `createdAt`, start another one, unless this operator is `starter` or `barredUntil` hasn't passed.
 - **Signatures:** anyone may hand them in. A repeated one changes nothing and costs its gas; a wrong one gives `NotValidator`.
 - **Alarm:** stop signing at once, remember it across restarts, and vote to pause (SPEC §9). If the bridge key holds less than 0.02 STEEM, propose and hand in its signature from the operator address. Don't send it STEEM: whoever stole it takes that. Remember what an operator has cleared, and raise it again only for something new. While the bridge is
   paused, go on registering the validator's own new bridge key and signing validator sets.

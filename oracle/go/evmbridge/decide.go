@@ -138,6 +138,94 @@ func strangeSet(b *bnbView, known func(common.Hash) (bool, error)) (active, queu
 	return active, queued, nil
 }
 
+// Levels of a validator set that waits on BNB (BridgeMinter.NextSet.level).
+const (
+	setSlow   uint8 = 1 // two thirds signed it: 28 days, and a pause stops it
+	setNormal uint8 = 2 // 75%: a pause stops it
+	setStrong uint8 = 3 // 90%: it survives a pause
+)
+
+func setLevel(weight int) uint8 {
+	switch {
+	case weight >= StrongSet:
+		return setStrong
+	case weight >= Threshold:
+		return setNormal
+	case weight >= SlowSet:
+		return setSlow
+	}
+	return 0
+}
+
+// carrySetFrom is from when on a messenger carries the next set. One that not everybody
+// signed yet gets a little longer: with more weight it waits less on BNB, or no pause can
+// stop it there.
+func carrySetFrom(level uint8, createdAt, reachedAt uint64) time.Time {
+	switch level {
+	case setStrong:
+		return unix(max(createdAt, reachedAt))
+	case setNormal:
+		return unix(max(createdAt, reachedAt)).Add(10 * time.Minute)
+	}
+	return unix(createdAt).Add(retrySetAfter)
+}
+
+// tooOldSet reports whether BNB refuses a set for its age, or soon will.
+func tooOldSet(nonce uint64, now time.Time) bool {
+	return now.After(timeOf(nonce).Add(remoteLifetime - time.Minute))
+}
+
+// replacesSet reports whether the hub's next set should go to BNB, where q waits now.
+// One with more weight takes its place there, and with 90% also a newer one. keep means
+// that q is fine as it is: the hub made it, and nothing speaks against it.
+func replacesSet(q nextSet, hash common.Hash, nonce uint64, level uint8, keep, paused bool) bool {
+	switch {
+	case q.ReadyAt == 0:
+		return true
+	case common.Hash(q.Hash) == hash:
+		// A shorter wait is worth the gas. Surviving a pause only matters during one.
+		return level > q.Level && (q.Level == setSlow || paused)
+	case q.Level == setSlow:
+		return level > setSlow
+	case keep:
+		return false
+	}
+	return level > q.Level || (level == setStrong && nonce > q.Nonce)
+}
+
+// keepsSet reports whether a set the hub made may go on waiting on BNB. While the bridge
+// is paused, its keys may have been stolen and replaced since.
+func keepsSet(waiting, next SetData, paused bool) bool {
+	return waiting.Nonce != 0 && (!paused || sameSet(waiting, next))
+}
+
+// sameSet compares two sets like the hub does before it makes a new one.
+func sameSet(a, b SetData) bool {
+	if len(a.Signers) != len(b.Signers) {
+		return false
+	}
+	for i, x := range a.Signers {
+		diff := int(a.Weights[i]) - int(b.weightOf(x))
+		if b.weightOf(x) == 0 || diff > WeightTolerance || diff < -WeightTolerance {
+			return false
+		}
+	}
+	return true
+}
+
+// setOnItsWay reports that BNB still has to finish the last set, so that the next one can
+// wait. One that only two thirds signed, or that SteemVM never made, doesn't hold it up,
+// and neither does one that waits while the bridge is paused.
+func setOnItsWay(v *View, b *bnbView, known func(common.Hash) (bool, error)) (bool, error) {
+	if b.SetHash != v.ActiveHash {
+		return true, nil
+	}
+	if b.Next.ReadyAt == 0 || b.Next.Level == setSlow || v.Paused {
+		return false, nil
+	}
+	return known(b.Next.Hash)
+}
+
 // strangeUpgrade reports new code waiting on BNB that SteemVM's validators didn't
 // vote for: whoever has 75% of the keys is taking the contract over.
 func strangeUpgrade(b *bnbView, vote func(n uint64) (Action, error)) (bool, error) {
