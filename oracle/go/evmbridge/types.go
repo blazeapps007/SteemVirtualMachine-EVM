@@ -13,6 +13,7 @@ import (
 	"encoding/binary"
 	"fmt"
 	"math/big"
+	"slices"
 	"strings"
 	"time"
 
@@ -302,11 +303,47 @@ func read(ctx context.Context, c caller, a *abi.ABI, addr common.Address, block 
 	if len(out) == 0 {
 		return nil, fmt.Errorf("%s: no contract at %s", method, addr)
 	}
+	if a == &minterABI {
+		out = fromRelease1(method, out)
+	}
 	v, err := a.Unpack(method, out)
 	if err != nil {
 		return nil, fmt.Errorf("%s: %w", method, err)
 	}
 	return v, nil
+}
+
+// fromRelease1 brings an answer of BridgeMinter's first release into today's form: its
+// waiting validator set has no level. Validators update their oracles before they vote
+// for an upgrade, so an oracle has to read the contract from before it as well.
+func fromRelease1(method string, out []byte) []byte {
+	const word = 32
+	at := 0 // where the waiting set begins
+	switch method {
+	case "nextSet":
+		if len(out) != 4*word {
+			return out
+		}
+	case "snapshot":
+		// The first list begins right after the 19 fixed words, which are 20 today.
+		const old, lists = 19 * word, 1 + 15
+		if len(out) < word+old || new(big.Int).SetBytes(out[lists*word:(lists+1)*word]).Cmp(big.NewInt(old)) != 0 {
+			return out
+		}
+		out = slices.Clone(out)
+		for i := lists; i < lists+4; i++ {
+			w := out[i*word : (i+1)*word]
+			new(big.Int).Add(new(big.Int).SetBytes(w), big.NewInt(word)).FillBytes(w)
+		}
+		at = (1 + 4) * word
+	default:
+		return out
+	}
+	level := make([]byte, word)
+	if new(big.Int).SetBytes(out[at+2*word:at+3*word]).Sign() != 0 { // something waits
+		level[word-1] = setNormal // that release took nothing less, and a pause always stopped it
+	}
+	return slices.Insert(slices.Clone(out), at+4*word, level...)
 }
 
 // read1 is read for a single output, converted to T.

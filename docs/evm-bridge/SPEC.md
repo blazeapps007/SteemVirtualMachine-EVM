@@ -158,6 +158,9 @@ approvals, open transfers and signatures stay as they are.
 - **Releases follow one another.** Every contract's code carries its name and a release number (`bridgePart`, `bridgeRelease`). A contract accepts only code of its own name with the next number, so an old release with a known mistake can't come back. Only the gov address may
   go back. Ordinary accounts that delegate to such code (EIP-7702) are refused too.
 - **`BridgeMinter` tries its successor first.** After an upgrade of its own code it asks the new code to check a set and to refuse a wrong signature. If that fails, the upgrade fails: nothing else could repair a `BridgeMinter` that no longer knows its validators.
+- **Oracles first, contracts second.** Validators can only vote for code their oracle knows, so they update it before the vote, and it runs against the old contracts until the upgrade is over. Every oracle therefore reads the release
+  before as well. In release 2 that's the waiting validator set, which had no level in release 1.
+- **Upgrade order for release 2:** `BridgeMinter`, then the hub and `SvmBridgeSets`, close together. Transfers go on. New validator sets wait until all three are done, because their numbers changed.
 - **Storage may only grow at the end.** `contracts/evm-bridge/check-storage.sh` compares it with the last release, and also what the stored values mean: the order of enums, the constants and the names of hashed places.
 
 Wrapped tokens can't be upgraded: holders of wSTEEM keep a plain ERC-20 whose rules never change. Only what mints it can.
