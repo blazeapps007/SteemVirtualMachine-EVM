@@ -20,9 +20,15 @@ func TestSetLevels(t *testing.T) {
 	for weight, want := range map[int]uint8{0: 0, 6666: 0, 6667: setSlow, 7499: setSlow, 7500: setNormal, 8999: setNormal, 9000: setStrong, 10000: setStrong} {
 		require.Equal(t, want, setLevel(weight), weight)
 	}
-	require.Equal(t, unix(500), carrySetFrom(setStrong, 100, 500))
-	require.Equal(t, unix(500).Add(10*time.Minute), carrySetFrom(setNormal, 100, 500), "the others get a little time to sign too")
-	require.Equal(t, unix(100).Add(time.Hour), carrySetFrom(setSlow, 100, 0))
+	for _, interval := range []time.Duration{12 * time.Hour, 24 * time.Hour} { // the least on a main chain, and what's planned
+		require.Equal(t, unix(500), carrySetFrom(setStrong, 100, 500, interval))
+		require.Equal(t, unix(500).Add(10*time.Minute), carrySetFrom(setNormal, 100, 500, interval), "the others get a little time to sign too")
+		require.Equal(t, unix(100).Add(time.Hour), carrySetFrom(setSlow, 100, 0, interval))
+	}
+	// A test chain: before a messenger may start the next set, or none ever gets to BNB.
+	const short = 10 * time.Minute
+	require.Equal(t, unix(100).Add(short/2), carrySetFrom(setSlow, 100, 0, short))
+	require.Equal(t, unix(100).Add(short/4), carrySetFrom(setNormal, 100, 100, short))
 	now := time.Now()
 	made := func(ago time.Duration) uint64 { return uint64(now.Add(-ago).Unix())<<32 | 7 } //nolint:gosec // test
 	require.False(t, tooOldSet(made(13*24*time.Hour), now))
@@ -109,6 +115,7 @@ func TestSetJob(t *testing.T) {
 		l.v.PendingHash = SetHash(l.v.Pending.set())
 	}
 	l.v.Active = SetData{Nonce: ago(time.Hour*99)<<32 | 1}
+	f.constant(hubABI, "setInterval", big.NewInt(86_400))
 	reached := uint64(0)
 	f.view(hubABI, "signaturesOf", func([]any) []any {
 		d := Digest(l.v.Domain, HashSet(l.v.Pending.set()))
@@ -136,6 +143,13 @@ func TestSetJob(t *testing.T) {
 	require.NotNil(t, jobFor(Threshold))
 	pend(30 * time.Minute)
 	require.Nil(t, jobFor(SlowSet), "the others get an hour")
+	// On BNB testnet a messenger may start the next set after 10 minutes. This one has to go before that.
+	f.constant(hubABI, "setInterval", big.NewInt(600))
+	pend(4 * time.Minute)
+	require.Nil(t, jobFor(SlowSet))
+	pend(6 * time.Minute)
+	require.NotNil(t, jobFor(SlowSet))
+	f.constant(hubABI, "setInterval", big.NewInt(86_400))
 	pend(14 * 24 * time.Hour)
 	require.Nil(t, jobFor(TotalWeight), "BNB would refuse it")
 	pend(2 * time.Hour)

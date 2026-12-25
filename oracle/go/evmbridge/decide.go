@@ -159,15 +159,16 @@ func setLevel(weight int) uint8 {
 
 // carrySetFrom is from when on a messenger carries the next set. One that not everybody
 // signed yet gets a little longer: with more weight it waits less on BNB, or no pause can
-// stop it there.
-func carrySetFrom(level uint8, createdAt, reachedAt uint64) time.Time {
+// stop it there. interval is the least time between two sets: on a test chain it can be
+// shorter than these waits, and then a newer set would always come before the carrying.
+func carrySetFrom(level uint8, createdAt, reachedAt uint64, interval time.Duration) time.Time {
 	switch level {
 	case setStrong:
 		return unix(max(createdAt, reachedAt))
 	case setNormal:
-		return unix(max(createdAt, reachedAt)).Add(10 * time.Minute)
+		return unix(max(createdAt, reachedAt)).Add(min(10*time.Minute, interval/4))
 	}
-	return unix(createdAt).Add(retrySetAfter)
+	return unix(createdAt).Add(min(retrySetAfter, interval/2))
 }
 
 // tooOldSet reports whether BNB refuses a set for its age, or soon will.

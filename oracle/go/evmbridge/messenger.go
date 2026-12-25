@@ -721,8 +721,15 @@ func (l *messengerLoop) setJob() (*job, error) {
 	}
 	sigs, weight := collectSigs(l.set, digest, who, all, StrongSet)
 	level := setLevel(weight)
-	since := carrySetFrom(level, pending.CreatedAt, at)
-	if level == 0 || time.Now().Before(since) || tooOldSet(next.Nonce, time.Now()) {
+	if level == 0 || tooOldSet(next.Nonce, time.Now()) {
+		return nil, nil
+	}
+	gap, err := hubRead[*big.Int](l.ctx, l.hub, "setInterval")
+	if err != nil {
+		return nil, err
+	}
+	since := carrySetFrom(level, pending.CreatedAt, at, time.Duration(gap.Int64())*time.Second)
+	if time.Now().Before(since) {
 		return nil, nil
 	}
 	return &job{

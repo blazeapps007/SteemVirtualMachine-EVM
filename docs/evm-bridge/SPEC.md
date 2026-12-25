@@ -208,7 +208,8 @@ Set updates **work while paused**, so stolen bridge keys can be replaced: regist
 
 **A set's number** (`nonce`) is `createdAt << 32 | number`, like a vote's (§6). The numbers follow each other without gaps, on both chains.
 
-**When messengers carry it:** at once with 9000, 10 minutes after it reached 7500, and an hour after it was made with 6667.
+**When messengers carry it:** at once with 9000, 10 minutes after it reached 7500, and an hour after it was made with 6667. If `setInterval` is short, as on a test network, it's a quarter and half of that interval instead, so a set
+is carried before the next one can replace it.
 
 ## 4. SteemVM to BNB
 
