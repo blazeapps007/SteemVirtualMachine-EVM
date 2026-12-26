@@ -17,7 +17,7 @@ together, and what to do when something goes wrong.
 
 - **Only the oracle changes.** This isn't a chain upgrade: you don't reset or re-sync your node.
 - **Only the Go oracle has the bridge.** If you run Python or JS, [switch to Go](#if-you-run-the-python-or-js-oracle) before step 2.
-- **The bridge starts only when validators with 90% of the stake have joined.** After that, transfers need 75% online.
+- **The bridge starts only when validators with 90% of the stake have joined.** After that, transfers need 75% online. So every validator should join before the start: with only the largest seven, one large validator offline would stop transfers.
 
 ## 1. Update your oracle
 
@@ -198,7 +198,9 @@ alias bridge='docker exec -it steemvm-oracle-go steem-oracle-go bridge'
 | `bridge idle … isn't in the validator set yet` | You joined after the start | Wait: you're in after the next validator update, at most once a day plus about 6 hours |
 | `THE BRIDGE ISN'T RUNNING` | A setting is wrong. Price votes and Steem duties go on | Fix what the message names, then restart |
 | `skipping an RPC provider for now` | One BNB data provider failed | Nothing. The oracle asks others |
+| `no contract at …`, before the BNB contracts are deployed | The oracle looks for contracts that don't exist yet. `this oracle can't tell what happens on BNB` and an error at the end of `bridge status` belong to it | Nothing. It ends with the deployment |
 | `this oracle can't tell what happens on BNB` | No two providers agree | Check your server's internet connection. If it lasts, add providers of your own with `ORACLE_EVM_RPCS_56` |
+| `address already reserved`, once | You sent a transaction from your validator's address, for example with MetaMask, just when the oracle sent a price vote | Nothing. The oracle sends the vote again after some seconds |
 | `this validator's node is … behind` | Your node isn't in sync, or the clock is wrong | Fix the node or the clock |
 | `BRIDGE UPGRADE` | New code is waiting on the bridge | If you don't know about it, ask at once, and vote `bridge pause` |
 | `only two thirds signed the validator set` | A validator list with less than 75% waits its 28 days | Check why. A pause stops it |
