@@ -18,3 +18,7 @@ contracts/evm-bridge/lib
 contracts/evm-bridge/out
 contracts/evm-bridge/cache
 contracts/evm-bridge/testnet/state
+
+# Keys for deployments
+.deploy-env
+.deploy-env.*

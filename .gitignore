@@ -53,3 +53,14 @@ steemvmd-exporttest
 
 # Draft release posts (published on the blog, not kept in the repo)
 Post.md
+# Presentation about the two bridges (local only)
+/bridges-presentation.html
+# Power Loans slides and their data (kept in their own repo)
+/bank.json
+/bridge-docs/
+/deck-preview.html
+/svm-power-loans.html
+
+# Keys for deployments: never commit
+.deploy-env
+.deploy-env.*

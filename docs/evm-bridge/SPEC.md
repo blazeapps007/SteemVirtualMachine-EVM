@@ -2,7 +2,7 @@
 
 **Status:** Draft 9, 27 December 2026. New since draft 8: a shorter launch (§12), and USDC and WBNB from BNB Chain on the first token list (§2.2). New in draft 8: two thirds of the weight can replace the validator set on BNB after 28 days, a set signed by 90% survives a pause, and a set's number contains the time it was made (§3.1). It describes the code on branch `release/v0.0.9a`:
 contracts in `contracts/evm-bridge/` (a submodule: <https://github.com/blazeapps007/evm-bridge>), the Go oracle in `oracle/go/evmbridge/`.
-Internal audits on 23 and 24 December 2026 (in the contracts repository, `audits/`), with the state of each fix in `FIXES.md` there. Nobody has audited the fixes from the second one. No independent audit. Not on mainnet.
+Internal audits on 23 and 24 December 2026 (in the contracts repository, `audits/`), with the state of each fix in `FIXES.md` there. Nobody has audited the fixes from the second one. No independent audit. On mainnet since 27 December 2026, closed until the validators open it; addresses in `DEPLOYMENTS.md` there.
 **Phase 1 (`v0.0.9a`):** STEEM, SBD and SHERPA from SteemVM and USDC and WBNB from BNB Chain (56), with contracts on the running v0.0.9 chain.
 Validators can list more tokens from either chain by vote.
 **Phase 2 (`v0.0.9b`):** the SteemVM side moves into the chain, with slashing.
@@ -472,7 +472,7 @@ The contracts are a submodule, so fetch them first: `git submodule update --init
 
 ## 15. Open decisions
 
-1. **Audit** before mainnet: promised in the published plan.
+1. **Independent audit:** promised in the published plan. The contracts were deployed without one.
 2. **SHERPA's own price:** which market, and who publishes it.
 3. **Python and JS validators:** wait for their clients, or run the Go client.
 4. **Trading liquidity** on BNB Chain.

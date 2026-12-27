@@ -2,8 +2,9 @@
 
 This guide is for SteemVM validators. It covers joining the bridge, which takes one command, and what to do when something goes wrong.
 
-> **The bridge isn't on mainnet yet.** The contracts are deployed first, and their addresses become part of the oracle release. If you installed
-> `v0.0.9a` before that, run the command in [step 1](#1-update-your-oracle) again once the release is announced.
+> **The contracts are on mainnet since 27 December 2026** ([addresses](https://github.com/blazeapps007/evm-bridge/blob/main/DEPLOYMENTS.md)). The bridge is closed until enough validators have updated.
+> If you installed `v0.0.9a` before that date, run the command in [step 1](#1-update-your-oracle) again: the earlier image doesn't know the addresses.
+> No independent auditor has checked the contracts.
 
 **In short**
 

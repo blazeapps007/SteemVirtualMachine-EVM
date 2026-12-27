@@ -602,8 +602,8 @@ Follow it:
 docker compose logs -f oracle-go     # or oracle-python / oracle-js
 ```
 
-**The bridge to BNB Chain** is part of the Go oracle from `v0.0.9a` on. It isn't on mainnet yet. Once it is,
-updating the oracle is all a validator does to join: [`BRIDGE_VALIDATOR_GUIDE.md`](BRIDGE_VALIDATOR_GUIDE.md).
+**The bridge to BNB Chain** is part of the Go oracle from `v0.0.9a` on. The contracts are on
+mainnet, and updating the oracle is all a validator does to join: [`BRIDGE_VALIDATOR_GUIDE.md`](BRIDGE_VALIDATOR_GUIDE.md).
 
 ### Manual attestation (fallback)
 

@@ -1,1 +1,19 @@
-{}
+{
+  "81630": {
+    "hub": "0xa18cac02a3def6290e3086c82f9b93ae84566311",
+    "created": {
+      "custody": "0x77d423fee7bfb52cd7371aab41117080d8cc3de7c4d692f0ec45189fc6eea07c",
+      "fees": "0x3007240387721bd291432f3c03015272e943a489fd9cb6c66828f6185482d822",
+      "hub": "0x7842d04a03022e9aa784511f826faf3dbaabb47acc218cfd4deb8ca35389f43b",
+      "minter": "0x14d7836a75cb18489610a1bc7d09e5daa4f7e186db845f219718284edbf06980",
+      "rpcs": "0x1964aa5f033b410e290f85300e73ec0f9b6f13cab77655b7e1ea35a136cbe59e",
+      "sets": "0xf2624096b9346ae2187065c5b2b935fcefe5b08d6be39b8a652d72d9f50a42a6",
+      "tokens": "0x7fdad27c62c2c4e113c0d5dda4844a85929ddd3afa96ea6a98835a4023f46b51",
+      "vault": "0xcf3de214bd74fa52022af7dd6f5f958edf996a64c0c44441b8effefc4a631b29",
+      "votes": "0x98cf2ab225f1fd5e635c23c36707406aa999f69b182ec26376dd7b764fb36bf5"
+    },
+    "nodes": [
+      "https://evm.steemvmscan.com"
+    ]
+  }
+}
