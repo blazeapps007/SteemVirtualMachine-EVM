@@ -13,7 +13,7 @@ Validators can list more tokens from either chain by vote.
 
 - A token is **locked on its home chain**. The same amount exists on the other chain, with the same decimals: STEEM,
   SBD and SHERPA are locked on SteemVM and become `wSTEEM`, `wSBD` and `wSHERPA` on BNB Chain. USDC and WBNB are locked on BNB Chain and become `bnb.USDC`
-  and `bnb.WBNB` on SteemVM. Returning them burns them and releases the original.
+  and `wBNB` on SteemVM. Returning them burns them and releases the original.
 - **Only listed tokens** can cross. The list starts with those five, and only a validator vote (7500) changes it.
 - **Validators sign, messengers deliver.** Every signature is stored on SteemVM.
 - Validator weights follow stake. They sum to 10000, and **7500** is needed for everything except pausing (**6700**). Two thirds (**6667**) can also replace the validator set on BNB, but only after 28 days (§3.1).
@@ -40,7 +40,7 @@ fee on transfers.
 | SteemVM | `SvmBridgeRpcs` | The shared list of BNB RPC addresses | 4.2 KB |
 | BNB | `BridgeMinter` | Checks signatures, mints and burns. Holds no funds | 23.4 KB |
 | BNB | `BridgeVault` | Holds tokens whose home is BNB: USDC, WBNB and later ones. Also creates the wrapped tokens. `BridgeMinter` is its only controller | 6.9 KB |
-| Both | `WrappedToken` | `wSTEEM` ("SteemVM STEEM"), `wSBD` ("SteemVM Steem Backed Dollars"), `wSHERPA` ("SteemVM Sherpa") on BNB; `bnb.USDC` ("USD Coin (BNB Chain)"), `bnb.WBNB` ("Wrapped BNB (BNB Chain)") on SteemVM. Later ones follow the same pattern. OpenZeppelin 5.7 ERC-20 with permit (the permit label is the name, or the symbol if the name is over 31 bytes). On BNB only `BridgeMinter` mints and burns; on SteemVM only custody. The one contract that can't be upgraded | 3.4 KB |
+| Both | `WrappedToken` | `wSTEEM` ("SteemVM STEEM"), `wSBD` ("SteemVM Steem Backed Dollars"), `wSHERPA` ("SteemVM Sherpa") on BNB; `bnb.USDC` ("USD Coin (BNB Chain)"), `wBNB` ("Wrapped BNB (BNB Chain)") on SteemVM. Later ones follow the same pattern. OpenZeppelin 5.7 ERC-20 with permit (the permit label is the name, or the symbol if the name is over 31 bytes). On BNB only `BridgeMinter` mints and burns; on SteemVM only custody. The one contract that can't be upgraded | 3.4 KB |
 | Both | `BridgeProxy` | The fixed address in front of each of the nine contracts above (§2.3) | 1.6 KB |
 
 `SvmBridgeVotes`, `SvmBridgeSets`, `SvmBridgeRpcs` and `SvmBridgeTokens` are separate only because one contract may not exceed 24 KB (24,576 bytes).
@@ -111,7 +111,7 @@ name or an address, so a fake token with the same name can't get in.
 | Home | Locked in | On the other chain | User sends it away with | And back with |
 |---|---|---|---|---|
 | SteemVM | `SvmBridgeCustody` | `w<SYMBOL>`, like `wSTEEM` | `bridgeOut` | `returnTokens` |
-| BNB | `BridgeVault` | `bnb.<SYMBOL>`, like `bnb.USDC` | `depositTokens` | `bridgeOut` |
+| BNB | `BridgeVault` | `bnb.<SYMBOL>`, like `bnb.USDC`. The chain's own coin: `wBNB` | `depositTokens` | `bridgeOut` |
 
 Both kinds use the same messages, confirmations, messengers and limits.
 
@@ -125,9 +125,11 @@ Both kinds use the same messages, confirmations, messengers and limits.
 | 1 | SBD | SteemVM | `0x0000000000000000000000000000000000000901` | `wSBD` |
 | 2 | SHERPA | SteemVM | `0x6103286f7e807a9E582EDB35c503D0ee7851DE58` | `wSHERPA` |
 | 3 | USDC | BNB | `0x8AC76a51cc950d9822D68b83fE1Ad97B32Cd580d` | `bnb.USDC` |
-| 4 | WBNB | BNB | `0xbb4CdB9CBd36B01bD1cBaEBF2De08d9173bc095c` | `bnb.WBNB` |
+| 4 | WBNB | BNB | `0xbb4CdB9CBd36B01bD1cBaEBF2De08d9173bc095c` | `wBNB` |
 
-The token list creates `bnb.USDC` and `bnb.WBNB` during the deployment. Custody is deployed before it and gets their addresses worked out in advance; the token list refuses to start if they differ.
+**Names on SteemVM:** the ERC-20 form of a chain's own coin gets a `w`, like `wBNB`; every other token from there gets the chain's short form, like `bnb.USDC`, because other chains have a USDC too. The token list knows the coin by its address (`remoteNames`), so another token that calls itself WBNB becomes `bnb.WBNB`.
+
+The token list creates `bnb.USDC` and `wBNB` during the deployment. Custody is deployed before it and gets their addresses worked out in advance; the token list refuses to start if they differ.
 
 **Adding a token**
 1. A validator runs `bridge add-token <chain id> <address> <cap> <daily limit> <minimum>`. Its oracle reads name, symbol and decimals from

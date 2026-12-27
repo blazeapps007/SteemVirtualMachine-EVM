@@ -213,11 +213,28 @@ type Token struct {
 }
 
 // chainPrefix goes before the names of tokens from another chain, as in bnb.USDC, because
-// several chains have a USDC. The wrapped tokens on SteemVM have the same names.
-var chainPrefix = map[uint64]string{56: "bnb.", 97: "bnb."}
+// several chains have a USDC. chainCoin is the ERC-20 form of a chain's own coin, which gets
+// a "w" instead: wBNB. The wrapped tokens on SteemVM have the same names.
+var (
+	chainPrefix = map[uint64]string{56: "bnb.", 97: "bnb."}
+	chainCoin   = map[coinID]string{
+		{56, common.HexToAddress("0xbb4CdB9CBd36B01bD1cBaEBF2De08d9173bc095c")}: "wBNB",
+		{97, common.HexToAddress("0xae13d989daC2f0dEbFf460aC112a837C89BAa7cd")}: "wBNB",
+	}
+)
+
+type coinID struct {
+	chain uint64
+	token common.Address
+}
 
 // Label is what a token is called here, safe to print.
-func (t Token) Label() string { return chainPrefix[t.ChainId] + plain(t.Symbol) }
+func (t Token) Label() string {
+	if coin := chainCoin[coinID{t.ChainId, t.Token}]; coin != "" {
+		return coin
+	}
+	return chainPrefix[t.ChainId] + plain(t.Symbol)
+}
 
 type TokenRow struct {
 	Info        Token

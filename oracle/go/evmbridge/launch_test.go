@@ -260,9 +260,17 @@ func TestPublishedHub(t *testing.T) {
 func TestTokensFromBNBShowTheirChain(t *testing.T) {
 	for _, c := range []struct {
 		chain        uint64
+		token        string
 		symbol, want string
-	}{{56, "USDC", "bnb.USDC"}, {97, "WBNB", "bnb.WBNB"}, {81630, "STEEM", "STEEM"}, {56, "a\x1b[2K", `bnb.a\x1b[2K`}} {
-		if got := (Token{ChainId: c.chain, Symbol: c.symbol}).Label(); got != c.want {
+	}{
+		{56, "0x8AC76a51cc950d9822D68b83fE1Ad97B32Cd580d", "USDC", "bnb.USDC"},
+		{56, "0xbb4CdB9CBd36B01bD1cBaEBF2De08d9173bc095c", "WBNB", "wBNB"},
+		{97, "0xae13d989daC2f0dEbFf460aC112a837C89BAa7cd", "WBNB", "wBNB"},
+		{56, "0x01", "WBNB", "bnb.WBNB"}, // only calls itself WBNB
+		{81630, "0xbb4CdB9CBd36B01bD1cBaEBF2De08d9173bc095c", "STEEM", "STEEM"},
+		{56, "0x01", "a\x1b[2K", `bnb.a\x1b[2K`},
+	} {
+		if got := (Token{ChainId: c.chain, Token: common.HexToAddress(c.token), Symbol: c.symbol}).Label(); got != c.want {
 			t.Errorf("chain %d, %q: %q instead of %q", c.chain, c.symbol, got, c.want)
 		}
 	}
