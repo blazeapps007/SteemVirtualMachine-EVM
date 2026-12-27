@@ -64,3 +64,6 @@ Post.md
 # Keys for deployments: never commit
 .deploy-env
 .deploy-env.*
+
+# Local snapshots of the RPC node (13+ GB)
+/rpc-node/snapshots/

@@ -22,3 +22,6 @@ contracts/evm-bridge/testnet/state
 # Keys for deployments
 .deploy-env
 .deploy-env.*
+
+# Local snapshots of the RPC node
+rpc-node/snapshots
