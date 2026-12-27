@@ -609,7 +609,7 @@ language must do exactly the same way:
   | End of a wait on BNB | `apply <minter> <number>`; for a validator set `apply set <set hash>` | `readyAt` + 5 s |
 
 - **Messenger fee:** every member of the active set calls `SvmBridgeFees.reportFee` when its own report is over 12 hours old or more than 10% off,
-  at most every 10 minutes: `gas × gasPrice × 1.15 × 1.10 × (STEEM per BNB)`, rounded up to 0.001 STEEM. `gas` is 265,000 + 1,000 per validator in the set
+  at most every 10 minutes: `gas × gasPrice × 1.15 × 1.10 × (STEEM per BNB)`, rounded up to 0.001 STEEM. `gas` is 300,000 + 1,000 per validator in the set
   + 6,200 per signature needed to reach 7500, heaviest first. `gasPrice` is the middle answer of all providers (the higher
   of two), and the messenger pays that price × 1.15, so the fee covers it.
   STEEM per BNB is Chainlink's BNB/USD on BNB Chain (`0x0567F2323251f0Aab15c8dFb1967E4e8A7D42aeE`; testnet `0x2514895c72f50D8bd4B4F9b1110F0D6bD2c97526`;
@@ -631,6 +631,10 @@ language must do exactly the same way:
 - **Alarm:** stop signing at once, remember it across restarts, and vote to pause (SPEC §9). If the bridge key holds less than 0.02 STEEM, propose and hand in its signature from the operator address. Don't send it STEEM: whoever stole it takes that. Remember what an operator has cleared, and raise it again only for something new. While the bridge is
   paused, go on registering the validator's own new bridge key and signing validator sets.
 - **Payouts** run beside the loop that reads BNB, never in it. After three failures try once a day. Skip SteemVM's module accounts: the chain refuses them only when the block is made, so there's no receipt.
+- **Opening a new bridge:** only while the hub is started, paused and `pauseNonce` is 0, so it was never open. If the release names this hub (`oracle/evmbridge/published.json`), check that every proxy was created by the
+  published transaction (mined, right sender and nonce, creation code of the release), that its code is in `code.json`, that BNB knows set 1 and isn't paused, and that the tokens are the same on both sides. Then vote for `unpause` with value 0. After any later pause, never vote by yourself.
+- **Set 1 lists operator addresses.** While a set names this validator's operator address, the operator key signs for it, and the bridge key sends (`SvmBridgeSets.memberOf` resolves it). If BNB's set and the hub's name different keys of this validator, sign with both.
+- **The bridge key's first STEEM:** send it 1 STEEM from the operator address, once per key, if the operator keeps at least 0.2.
 - **A new bridge key** counts from the next validator set on. Until then the previous key signs that set.
 - **A validator set made while a key was being replaced** may list the validator's other key: accept it if `SvmBridgeSets.operatorOfKey` names the same operator, or if it's the
   operator address itself (or its placeholder, `keccak256(abi.encode(operator))`): the validator registered its first key in that very block.

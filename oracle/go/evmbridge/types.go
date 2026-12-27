@@ -212,6 +212,13 @@ type Token struct {
 	MinAmount  *big.Int
 }
 
+// chainPrefix goes before the names of tokens from another chain, as in bnb.USDC, because
+// several chains have a USDC. The wrapped tokens on SteemVM have the same names.
+var chainPrefix = map[uint64]string{56: "bnb.", 97: "bnb."}
+
+// Label is what a token is called here, safe to print.
+func (t Token) Label() string { return chainPrefix[t.ChainId] + plain(t.Symbol) }
+
 type TokenRow struct {
 	Info        Token
 	SvmToken    common.Address

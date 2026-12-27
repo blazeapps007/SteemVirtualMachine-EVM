@@ -418,7 +418,7 @@ func (h *Hub) Amount(ctx context.Context, asset uint32, v *big.Int) string {
 	if err != nil {
 		return fmt.Sprintf("%s units of token %d", v, asset)
 	}
-	return UnitsOf(v, t.Decimals) + " " + plain(t.Symbol)
+	return UnitsOf(v, t.Decimals) + " " + t.Label()
 }
 
 // OnChainError means a transaction was mined and failed, so its gas is gone.
@@ -542,10 +542,10 @@ func (h *Hub) submit(ctx context.Context, key *ecdsa.PrivateKey, spare, limit ui
 	}
 }
 
-// nonceClash reports that another program used the bridge key at the same moment:
-// an operator command while the oracle runs.
+// nonceClash reports that something else used the same address at the same moment: an
+// operator command while the oracle runs, or a price vote from the operator address.
 func nonceClash(err error) bool {
-	for _, s := range []string{"replacement transaction underpriced", "nonce too low", "invalid nonce", "invalid sequence", "already known"} {
+	for _, s := range []string{"replacement transaction underpriced", "nonce too low", "invalid nonce", "invalid sequence", "already known", "already reserved"} {
 		if strings.Contains(err.Error(), s) {
 			return true
 		}

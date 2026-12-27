@@ -141,7 +141,8 @@ func (l *payLoop) pay(v *View, minter common.Address, ns []uint64, tried *int) e
 			continue
 		}
 		l.noteReturn(minter, n, false)
-		if v.Paused || !v.member(l.hub.Self) {
+		me := l.self(v)
+		if v.Paused || me == (common.Address{}) {
 			continue
 		}
 		if l.cfg.Unpayable != nil && l.cfg.Unpayable(st.To) {
@@ -155,7 +156,7 @@ func (l *payLoop) pay(v *View, minter common.Address, ns []uint64, tried *int) e
 			continue
 		}
 		order := rankFirst(v.Active.Signers, key, st.FinalizedBy)
-		if time.Since(unix(st.FinalizedAt)) < l.cfg.Turn*time.Duration(indexOf(order, l.hub.Self)) {
+		if time.Since(unix(st.FinalizedAt)) < l.cfg.Turn*time.Duration(indexOf(order, me)) {
 			continue
 		}
 		if *tried++; *tried > payTries || l.ctx.Err() != nil {

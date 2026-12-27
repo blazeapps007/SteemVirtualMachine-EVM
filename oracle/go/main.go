@@ -32,8 +32,8 @@
 //
 // With ORACLE_MULTISIG_ENABLED=true it also runs the svm.bank multisig signer
 // (its ORACLE_MULTISIG_* / ORACLE_STEEM_ACTIVE_WIF variables are listed in
-// multisig.go and oracle/PROTOCOL.md §11). With ORACLE_BRIDGE_ENABLED=true it also
-// runs the bridge to BNB Chain (evmbridge.go lists its variables).
+// multisig.go and oracle/PROTOCOL.md §11). Where this release knows a bridge to BNB Chain, it
+// also runs that (evmbridge.go lists its variables).
 //
 // `steem-oracle-go version` prints the release, `steem-oracle-go bridge` the bridge's
 // operator commands.
@@ -205,7 +205,7 @@ func run(logger log.Logger) error {
 		return err
 	}
 
-	// The bridge to BNB Chain (opt-in), likewise; see evmbridge.go.
+	// The bridge to BNB Chain, likewise; see evmbridge.go.
 	startBridge(ctx, logger, stateDir, external)
 
 	return relayer.Run(ctx, logger, clientCtx, nodeRPC, cfg, stateDir, priceSource, gasPrices)

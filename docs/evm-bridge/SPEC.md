@@ -1,9 +1,9 @@
 # SteemVM EVM Bridge: Specification
 
-**Status:** Draft 8, 25 December 2026. New since draft 7: two thirds of the weight can replace the validator set on BNB after 28 days, a set signed by 90% survives a pause, and a set's number contains the time it was made (§3.1). It describes the code on branch `release/v0.0.9a`:
+**Status:** Draft 9, 27 December 2026. New since draft 8: a shorter launch (§12), and USDC and WBNB from BNB Chain on the first token list (§2.2). New in draft 8: two thirds of the weight can replace the validator set on BNB after 28 days, a set signed by 90% survives a pause, and a set's number contains the time it was made (§3.1). It describes the code on branch `release/v0.0.9a`:
 contracts in `contracts/evm-bridge/` (a submodule: <https://github.com/blazeapps007/evm-bridge>), the Go oracle in `oracle/go/evmbridge/`.
 Internal audits on 23 and 24 December 2026 (in the contracts repository, `audits/`), with the state of each fix in `FIXES.md` there. Nobody has audited the fixes from the second one. No independent audit. Not on mainnet.
-**Phase 1 (`v0.0.9a`):** STEEM, SBD and SHERPA between SteemVM and BNB Chain (56), with contracts on the running v0.0.9 chain.
+**Phase 1 (`v0.0.9a`):** STEEM, SBD and SHERPA from SteemVM and USDC and WBNB from BNB Chain (56), with contracts on the running v0.0.9 chain.
 Validators can list more tokens from either chain by vote.
 **Phase 2 (`v0.0.9b`):** the SteemVM side moves into the chain, with slashing.
 
@@ -11,10 +11,10 @@ Validators can list more tokens from either chain by vote.
 
 ## 1. Overview
 
-- A token is **locked on its home chain**. The same amount exists on the other chain as `w<SYMBOL>`, with the same decimals: STEEM,
-  SBD and SHERPA are locked on SteemVM and become `wSTEEM`, `wSBD` and `wSHERPA` on BNB Chain. Returning them burns them and
-  releases the original.
-- **Only listed tokens** can cross. The list starts with those three, and only a validator vote (7500) changes it.
+- A token is **locked on its home chain**. The same amount exists on the other chain, with the same decimals: STEEM,
+  SBD and SHERPA are locked on SteemVM and become `wSTEEM`, `wSBD` and `wSHERPA` on BNB Chain. USDC and WBNB are locked on BNB Chain and become `bnb.USDC`
+  and `bnb.WBNB` on SteemVM. Returning them burns them and releases the original.
+- **Only listed tokens** can cross. The list starts with those five, and only a validator vote (7500) changes it.
 - **Validators sign, messengers deliver.** Every signature is stored on SteemVM.
 - Validator weights follow stake. They sum to 10000, and **7500** is needed for everything except pausing (**6700**). Two thirds (**6667**) can also replace the validator set on BNB, but only after 28 days (§3.1).
 - **No owner keys, no guardians.** Settings and the contracts' code change only by validator vote.
@@ -39,8 +39,8 @@ fee on transfers.
 | SteemVM | `SvmBridgeSets` | Bridge keys and validator sets, computed from the staking precompile `0x…0800` | 12.4 KB |
 | SteemVM | `SvmBridgeRpcs` | The shared list of BNB RPC addresses | 4.2 KB |
 | BNB | `BridgeMinter` | Checks signatures, mints and burns. Holds no funds | 23.4 KB |
-| BNB | `BridgeVault` | Holds tokens whose home is BNB; empty until one is listed. Also creates the wrapped tokens. `BridgeMinter` is its only controller | 6.9 KB |
-| Both | `WrappedToken` | `wSTEEM` ("SteemVM STEEM"), `wSBD` ("SteemVM Steem Backed Dollars"), `wSHERPA` ("SteemVM Sherpa"); later ones are named "SteemVM " + the listed name. OpenZeppelin 5.7 ERC-20 with permit (the permit label is the name, or the symbol if the name is over 31 bytes). On BNB only `BridgeMinter` mints and burns; on SteemVM only custody. The one contract that can't be upgraded | 3.4 KB |
+| BNB | `BridgeVault` | Holds tokens whose home is BNB: USDC, WBNB and later ones. Also creates the wrapped tokens. `BridgeMinter` is its only controller | 6.9 KB |
+| Both | `WrappedToken` | `wSTEEM` ("SteemVM STEEM"), `wSBD` ("SteemVM Steem Backed Dollars"), `wSHERPA` ("SteemVM Sherpa") on BNB; `bnb.USDC` ("USD Coin (BNB Chain)"), `bnb.WBNB` ("Wrapped BNB (BNB Chain)") on SteemVM. Later ones follow the same pattern. OpenZeppelin 5.7 ERC-20 with permit (the permit label is the name, or the symbol if the name is over 31 bytes). On BNB only `BridgeMinter` mints and burns; on SteemVM only custody. The one contract that can't be upgraded | 3.4 KB |
 | Both | `BridgeProxy` | The fixed address in front of each of the nine contracts above (§2.3) | 1.6 KB |
 
 `SvmBridgeVotes`, `SvmBridgeSets`, `SvmBridgeRpcs` and `SvmBridgeTokens` are separate only because one contract may not exceed 24 KB (24,576 bytes).
@@ -58,10 +58,10 @@ Anything not listed doesn't exist: no admin withdrawal and no arbitrary call. Up
 
 | Function | Who | Notes |
 |---|---|---|
-| `bridgeOut(asset, to, amount, messengerFee)` | Anyone | Asset 0 = STEEM, 1 = SBD, 2 = SHERPA. The bridge fee comes off `amount`. The messenger fee is always STEEM, sent with the call, and must be at least the current one. For other tokens from SteemVM, first approve the **custody** contract. Wrapped ones are burned and need no approval |
+| `bridgeOut(asset, to, amount, messengerFee)` | Anyone | Asset 0 = STEEM, 1 = SBD, 2 = SHERPA, 3 = USDC, 4 = WBNB. The bridge fee comes off `amount`. The messenger fee is always STEEM, sent with the call, and must be at least the current one. For other tokens from SteemVM, first approve the **custody** contract. Wrapped ones are burned and need no approval |
 | `raiseMessengerFee(id)` | Anyone | Adds the STEEM sent to a waiting transfer's fee |
 | `payOut(minter, number)` | A validator, or the recipient as a backup | Pays a finalized return, once |
-| `start()` | A registered validator, once | Needs 90% of stake registered |
+| `start()` | Anyone, once | Makes set 1 from the live stake. The caller has no say in it. Validators without a bridge key are listed under their operator address |
 | `signWithdrawals`, `signSet` | Anyone, with a validator's signature (active or pending set) | Stores signatures. What counts is who signed, not who sends. One that's stored already changes nothing |
 | `signAction(number, sig)` | The same | Votes for a proposal. The same signature is the proof on BNB. So a validator whose bridge key was robbed of its STEEM can still vote to pause, from its operator address |
 | `applyVote(number)` | A validator or listed messenger | Puts a passed vote into effect on SteemVM |
@@ -105,15 +105,29 @@ token's supply or locked amount, returns, deliveries and carried actions, all fr
 ### 2.2 The token list
 
 A token is **its home chain's ID and its address there**, for example `81630:0x6103286f7e807a9E582EDB35c503D0ee7851DE58` (SHERPA) or
-`56:<address>` for one from BNB. Each listed token has one number, the same on both chains. Transfers carry only that number, never a
+`56:0x8AC76a51cc950d9822D68b83fE1Ad97B32Cd580d` (USDC on BNB Chain). Each listed token has one number, the same on both chains. Transfers carry only that number, never a
 name or an address, so a fake token with the same name can't get in.
 
-| Home | Locked in | Exists as `w<SYMBOL>` on | User sends it away with | And back with |
+| Home | Locked in | On the other chain | User sends it away with | And back with |
 |---|---|---|---|---|
-| SteemVM | `SvmBridgeCustody` | BNB | `bridgeOut` | `returnTokens` |
-| BNB | `BridgeVault` | SteemVM | `depositTokens` | `bridgeOut` |
+| SteemVM | `SvmBridgeCustody` | `w<SYMBOL>`, like `wSTEEM` | `bridgeOut` | `returnTokens` |
+| BNB | `BridgeVault` | `bnb.<SYMBOL>`, like `bnb.USDC` | `depositTokens` | `bridgeOut` |
 
 Both kinds use the same messages, confirmations, messengers and limits.
+
+**Why `bnb.`:** other chains have a USDC too. If SteemVM is connected to another one later, its USDC gets that chain's prefix and is a separate token. The names can't be changed after the deployment.
+
+**The first list**
+
+| Number | Token | Home | Address there | On the other chain |
+|---|---|---|---|---|
+| 0 | STEEM | SteemVM | the gas coin | `wSTEEM` |
+| 1 | SBD | SteemVM | `0x0000000000000000000000000000000000000901` | `wSBD` |
+| 2 | SHERPA | SteemVM | `0x6103286f7e807a9E582EDB35c503D0ee7851DE58` | `wSHERPA` |
+| 3 | USDC | BNB | `0x8AC76a51cc950d9822D68b83fE1Ad97B32Cd580d` | `bnb.USDC` |
+| 4 | WBNB | BNB | `0xbb4CdB9CBd36B01bD1cBaEBF2De08d9173bc095c` | `bnb.WBNB` |
+
+The token list creates `bnb.USDC` and `bnb.WBNB` during the deployment. Custody is deployed before it and gets their addresses worked out in advance; the token list refuses to start if they differ.
 
 **Adding a token**
 1. A validator runs `bridge add-token <chain id> <address> <cap> <daily limit> <minimum>`. Its oracle reads name, symbol and decimals from
@@ -132,9 +146,10 @@ that delivers less than was sent.
 
 **Check before voting:**
 - Who can create more of it, freeze it or change its code. SHERPA's contract has a minter role: whoever holds it can create SHERPA. The
-  bridge stays fully backed, but the price is their responsibility. USDT on BNB can be created and changed by its owner.
-- **A token from BNB puts outside money at risk.** Its limits should be small against the validators' stake (about $5,100 on 22 December 2026)
-  until slashing and an audit are in place. None is listed at launch.
+  bridge stays fully backed, but the price is their responsibility. USDC on BNB Chain is Binance's own version, not Circle's:
+  Binance can create more of it and replace its code. WBNB can't be changed by anybody.
+- **A token from BNB puts outside money at risk.** The validators' whole stake was worth about $5,700 on 27 December 2026, and nothing
+  punishes a false signature yet. So whoever holds USDC or WBNB on the bridge trusts the validators with it.
 
 ### 2.3 Upgrades
 
@@ -261,6 +276,7 @@ A transfer to BNB must be worth at least **$5** (`TooSmall(least)` says how much
 - The token list reads the feed itself, from the precompile `0x…0902`. Validators already vote on those prices.
 - **Each token has a price rule:** the name of a feed and a rate. Once validators publish a price for SHERPA, `bridge set-price-feed SHERPA <name>` and `bridge set-price-rate SHERPA 1` switch to it. The new
   pair must first be on the price feed's list, which takes a governance proposal and an oracle release.
+- **USDC and WBNB have no price feed on SteemVM,** so their fixed minimum counts, in both directions: 5 USDC and 0.012 WBNB ($5.61 at $467 per BNB). If BNB's price moves a lot, validators can change it with `bridge set-min`.
 - **Without a price less than a day old,** only the token's small fixed minimum counts (1 STEEM, 0.1 SBD, 100 SHERPA). So a stopped price feed never blocks the bridge, and the messenger fee still covers the gas.
 - **Tokens listed later** have no price rule at first, so only their fixed minimum counts.
 - **Coming back from BNB** only the fixed minimum counts, so nobody gets stuck with an amount under $5.
@@ -408,7 +424,7 @@ uint256 cap, uint256 dailyLimit, uint256 minAmount`; its action's `target` is th
 ## 11. Oracle settings and commands
 
 Settings are in `oracle/.env.example`. Validators' guide: `Instructions/BRIDGE_VALIDATOR_GUIDE.md`. The oracle needs its own node's **EVM JSON-RPC**: the Docker
-setup switches it on, a node without Docker needs `[json-rpc] enable = true` in `app.toml`. Its bridge key needs about 1 STEEM for gas: a report costs well under 0.001 STEEM. For the messenger
+setup switches it on, a node without Docker needs `[json-rpc] enable = true` in `app.toml`. Its bridge key needs about 1 STEEM for gas, which the oracle sends once from the operator address: a report costs well under 0.001 STEEM. For the messenger
 fee it reads two prices that are already on chain, free and without a key: BNB/USD from Chainlink on BNB Chain and STEEM/USD from SteemVM's price feed. If one is missing
 or old, it asks the oracle's price source (`ORACLE_PRICE_SOURCE`). Without any price, the validator doesn't report that fee; everything else works.
 
@@ -424,12 +440,15 @@ A wrong bridge setting stops only the bridge: the oracle logs it every 10 minute
 
 1. Deploy the code of the seven SteemVM contracts. Work out all proxy addresses from the deployer's nonces, on both chains, and the tokens the vault will create.
 2. Deploy the seven proxies on SteemVM, the hub last. Each is set up in the same transaction, so nobody can come first. The hub refuses to start unless the other six belong to it, and the token list unless custody has the same tokens and limits.
-3. Validators switch the bridge on; their oracles register keys. At 90% of stake, one validator calls `start`.
+3. Call `start`. The hub makes set 1 from the live stake, with every validator under its operator address, because nobody has a bridge key yet.
 4. On BNB, deploy the code of `BridgeMinter` and the vault, then the vault's proxy and `BridgeMinter`'s with exactly that set and the same tokens. The deployer must not send anything else on BNB before this.
-5. Publish the addresses with the transactions that created them (`deploy.json`). **Everyone checks them:** `bridge verify-deployment deploy.json` compares each creation transaction with the released code, shows who can replace the code (only the validators),
+5. Put the hub's address and the transactions that created the contracts into the oracle release (`oracle/evmbridge/published.json`, written by the tool), and publish it with `deploy.json`.
+6. **Validators update their oracle, nothing else.** Each oracle makes and registers a bridge key, funds it once with 1 STEEM from the operator address, and **checks the contracts:** it compares each creation transaction with the released code, shows who can replace the code (only the validators),
    and prints the settings. This matters: a proxy runs what its deployer gives it while it's created, and rights hidden there don't show later.
-6. Messengers join.
-7. **The bridge starts paused.** Validators open it with `bridge unpause`, which takes 9000 weight, or 7500 after 48 hours. That vote is each validator's word that it did the check.
+   The transactions come from the validator's own node, or from a public one if the node doesn't have them any more. Then the hash of the transaction and the address it creates are checked. `bridge verify-deployment` shows the same check to a person.
+7. **The bridge starts paused.** An oracle votes to open it only if every check passed: 9000 weight opens it at once, 7500 from 48 hours after the deployment. `ORACLE_BRIDGE_AUTO_OPEN=false` leaves the vote to the operator.
+   Oracles do this only for a bridge that was never open. After any later pause, operators vote by hand.
+8. Messengers join. With set 2, about 30 hours after the start, the bridge keys take over from the operator addresses. During that change an oracle signs with both keys.
 
 ## 13. Phase 2: `v0.0.9b`
 
@@ -438,7 +457,7 @@ A wrong bridge setting stops only the bridge: the oracle logs it every 10 minute
   the BNB contracts don't change. Old returns are read from the retired hub.
 - Precompile `0x…0903` keeps the hub's user functions. It must accept STEEM sent with the call, which `0x…0900` doesn't: prototype first.
 - Reports become fee-free, governance sets the SteemVM side's settings, and missed duties are scored, switched off at first.
-- **Slashing for provably false signatures**, and a full audit, should come before any token from BNB with real value (USDT, WBNB).
+- **Slashing for provably false signatures.** Until then nothing punishes validators who sign for USDC or WBNB that nobody returned. An earlier draft wanted slashing and an independent audit before any token from BNB; both are on the first list by the project's decision of 27 December 2026.
 
 ## 14. Testing
 

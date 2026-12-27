@@ -10,12 +10,15 @@ import (
 	"io"
 	"math/big"
 	"os"
+	"slices"
 	"sort"
 	"strings"
 
+	"github.com/ethereum/go-ethereum"
 	"github.com/ethereum/go-ethereum/accounts/abi"
 	"github.com/ethereum/go-ethereum/common"
 	"github.com/ethereum/go-ethereum/core/types"
+	"github.com/ethereum/go-ethereum/crypto"
 	"github.com/ethereum/go-ethereum/ethclient"
 
 	shared "steemvm/oracle/evmbridge"
@@ -45,6 +48,9 @@ var proxyCode = func() (p struct {
 type Deployment struct {
 	Hub     common.Address         `json:"hub"`
 	Created map[string]common.Hash `json:"created"`
+	// Nodes are public SteemVM nodes that have those transactions, for a validator whose
+	// own node started from a snapshot after them.
+	Nodes []string `json:"nodes,omitempty"`
 }
 
 // creation is a transaction that made a contract.
@@ -61,12 +67,19 @@ func readCreation(ctx context.Context, c *ethclient.Client, hash common.Hash) (c
 	if pending || tx.Hash() != hash {
 		return creation{}, fmt.Errorf("transaction %s isn't what this node says", hash)
 	}
+	from, err := types.Sender(types.LatestSignerForChainID(tx.ChainId()), tx)
+	if err != nil || !tx.Protected() {
+		return creation{}, fmt.Errorf("transaction %s isn't signed for one chain (%v)", hash, err)
+	}
 	r, err := c.TransactionReceipt(ctx, hash)
 	if err != nil {
 		return creation{}, fmt.Errorf("transaction %s: %w", hash, err)
 	}
 	if tx.To() != nil || r.Status != types.ReceiptStatusSuccessful {
 		return creation{}, fmt.Errorf("transaction %s didn't create a contract", hash)
+	}
+	if at := crypto.CreateAddress(from, tx.Nonce()); at != r.ContractAddress {
+		return creation{}, fmt.Errorf("transaction %s creates %s, not %s", hash, at, r.ContractAddress)
 	}
 	return creation{r.ContractAddress, string(tx.Data())}, nil
 }
@@ -189,55 +202,66 @@ func (h *Hub) checkCreation(p part, minter, vault common.Address, c creation, su
 	return s, nil
 }
 
-// verifyDeployment checks every contract of the bridge against its creation transaction.
-func verifyDeployment(ctx context.Context, cfg Config, h *Hub, args []string, out io.Writer) error {
-	if len(args) != 1 && !(len(args) == 3 && args[1] == "--node") {
-		return errors.New("verify-deployment needs the file with the creation transactions, and maybe: --node <EVM RPC of a SteemVM node that has them>")
+// verdict is what a check found out about one contract.
+type verdict struct {
+	part
+	settings settings
+	err      error
+}
+
+// localCreation finds a creation transaction on SteemVM: on the validator's own node, or
+// on another one if that node doesn't have transactions this old.
+func (h *Hub) localCreation(ctx context.Context, hash common.Hash, nodes []string) (creation, error) {
+	made, err := readCreation(ctx, h.c, hash)
+	if err == nil || !errors.Is(err, ethereum.NotFound) {
+		return made, err
 	}
-	b, err := os.ReadFile(args[0])
-	if err != nil {
-		return err
+	errs := []error{err}
+	for _, url := range nodes {
+		made, err := func() (creation, error) {
+			c, err := ethclient.DialContext(ctx, url)
+			if err != nil {
+				return creation{}, err
+			}
+			defer c.Close()
+			if id, err := c.ChainID(ctx); err != nil || id.Cmp(h.chainID) != 0 {
+				return creation{}, fmt.Errorf("it isn't a node of this chain (%v)", err)
+			}
+			return readCreation(ctx, c, hash)
+		}()
+		if err == nil {
+			return made, nil
+		}
+		errs = append(errs, fmt.Errorf("%s: %w", url, err))
 	}
-	var d Deployment
-	if err := json.Unmarshal(b, &d); err != nil {
-		return fmt.Errorf("%s: %w", args[0], err)
-	}
+	return creation{}, fmt.Errorf("%w. A node that started from a snapshot doesn't have old transactions: name another one with --node", errors.Join(errs...))
+}
+
+// verify checks every contract of the bridge against its creation transaction.
+func (h *Hub) verify(ctx context.Context, d Deployment, nodes []string, remote *Remote) ([]verdict, error) {
 	if d.Hub != h.Addr {
-		return fmt.Errorf("the file is about the hub %s, this oracle uses %s", d.Hub, h.Addr)
+		return nil, fmt.Errorf("the list of creations is about the hub %s, this oracle uses %s", d.Hub, h.Addr)
 	}
-	local := h.c
-	if len(args) == 3 {
-		if local, err = ethclient.DialContext(ctx, args[2]); err != nil {
-			return err
-		}
-		if id, err := local.ChainID(ctx); err != nil || id.Cmp(h.chainID) != 0 {
-			return fmt.Errorf("%s isn't a node of this chain (%v)", args[2], err)
-		}
-	}
-	remote, err := openRemote(ctx, cfg, h)
-	if err != nil {
-		return err
-	}
+	nodes = append(slices.Clone(nodes), d.Nodes...)
 	list, err := h.parts(ctx)
 	if err != nil {
-		return err
+		return nil, err
 	}
 	minter, err := partNamed(list, "minter")
 	if err != nil {
-		return err
+		return nil, err
 	}
 	vault, err := partNamed(list, "vault")
 	if err != nil {
-		return err
+		return nil, err
 	}
-	bad := 0
+	var out []verdict
 	for _, p := range list {
 		s, err := func() (settings, error) {
 			hash, ok := d.Created[p.name]
 			if !ok {
-				return nil, errors.New("the file doesn't have its creation transaction")
+				return nil, errors.New("its creation transaction isn't listed")
 			}
-			read := func(ctx context.Context, c *ethclient.Client) (creation, error) { return readCreation(ctx, c, hash) }
 			codeAt := func(a common.Address) func(ctx context.Context, c *ethclient.Client) (common.Hash, error) {
 				return func(ctx context.Context, c *ethclient.Client) (common.Hash, error) {
 					code, err := c.CodeAt(ctx, a, nil)
@@ -245,31 +269,68 @@ func verifyDeployment(ctx context.Context, cfg Config, h *Hub, args []string, ou
 				}
 			}
 			if p.remote {
-				made, err := agreeing(ctx, remote, read)
+				made, err := agreeing(ctx, remote, func(ctx context.Context, c *ethclient.Client) (creation, error) { return readCreation(ctx, c, hash) })
 				if err != nil {
 					return nil, err
 				}
 				return h.checkCreation(p, minter.addr, vault.addr, made, func(a common.Address) (common.Hash, error) { return agreeing(ctx, remote, codeAt(a)) })
 			}
-			made, err := read(ctx, local)
+			made, err := h.localCreation(ctx, hash, nodes)
 			if err != nil {
-				return nil, fmt.Errorf("%w. A node that started from a snapshot doesn't have old transactions: name another one with --node", err)
+				return nil, err
 			}
 			return h.checkCreation(p, minter.addr, vault.addr, made, func(a common.Address) (common.Hash, error) { return codeAt(a)(ctx, h.c) })
 		}()
+		out = append(out, verdict{p, s, err})
+	}
+	return out, nil
+}
+
+// verifyDeployment is the command: it checks the bridge this release knows, or the one in a file.
+func verifyDeployment(ctx context.Context, cfg Config, h *Hub, args []string, out io.Writer) error {
+	var nodes []string
+	if n := len(args); n >= 2 && args[n-2] == "--node" {
+		nodes, args = args[n-1:], args[:n-2]
+	}
+	d, known := cfg.published(h)
+	switch {
+	case len(args) > 1:
+		return errors.New("verify-deployment takes at most the file with the creation transactions, and maybe: --node <EVM RPC of a SteemVM node that has them>")
+	case len(args) == 1:
+		b, err := os.ReadFile(args[0])
 		if err != nil {
+			return err
+		}
+		d = Deployment{}
+		if err := json.Unmarshal(b, &d); err != nil {
+			return fmt.Errorf("%s: %w", args[0], err)
+		}
+	case !known:
+		return errors.New("this release doesn't know this bridge: name the file with its creation transactions")
+	}
+	remote, err := openRemote(ctx, cfg, h)
+	if err != nil {
+		return err
+	}
+	list, err := h.verify(ctx, d, nodes, remote)
+	if err != nil {
+		return err
+	}
+	bad := 0
+	for _, x := range list {
+		if x.err != nil {
 			bad++
-			fmt.Fprintf(out, "WRONG  %-8s %s\n       %v\n", p.name, p.addr, err)
+			fmt.Fprintf(out, "WRONG  %-8s %s\n       %v\n", x.name, x.addr, x.err)
 			continue
 		}
-		fmt.Fprintf(out, "ok     %-8s %s\n", p.name, p.addr)
-		names := make([]string, 0, len(s))
-		for k := range s {
+		fmt.Fprintf(out, "ok     %-8s %s\n", x.name, x.addr)
+		names := make([]string, 0, len(x.settings))
+		for k := range x.settings {
 			names = append(names, k)
 		}
 		sort.Strings(names)
 		for _, k := range names {
-			fmt.Fprintf(out, "       %s: %s\n", k, readable(s[k]))
+			fmt.Fprintf(out, "       %s: %s\n", k, readable(x.settings[k]))
 		}
 	}
 	if bad > 0 {

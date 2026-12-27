@@ -26,9 +26,9 @@ const (
 	shareInterval = 24 * time.Hour // tokens other than STEEM, and the treasury
 	claimTurn     = 5 * time.Minute
 
-	// What a delivery to a new address costs on BNB, measured
-	// (contracts/evm-bridge/test/DeliveryGas.t.sol).
-	deliverGas       = 265_000
+	// What a delivery to a new address costs on BNB, measured for the dearest kind: a token released from the vault
+	// (contracts/evm-bridge/test/DeliveryGas.t.sol and FirstFromBnb.t.sol).
+	deliverGas       = 300_000
 	deliverGasPerKey = 1_000 // validators in the set
 	deliverGasPerSig = 6_200 // signatures it takes to reach 7500
 	// sendPrice is what a messenger pays, in percent of Remote.GasPrice, and
@@ -104,7 +104,7 @@ func (l *feeLoop) pass() error {
 	l.messengerMu.Lock()
 	v, tokens := l.shared.view, l.shared.tokens
 	l.messengerMu.Unlock()
-	if v == nil || !v.started() || v.Retired || !v.member(l.hub.Self) || l.store.alarm() != "" {
+	if v == nil || !v.started() || v.Retired || l.self(v) == (common.Address{}) || l.store.alarm() != "" {
 		return nil
 	}
 	return errors.Join(l.report(v), l.setPayee(), l.claim(v, tokens))
@@ -122,7 +122,7 @@ func (l *feeLoop) report(v *View) error {
 	if err != nil {
 		return fmt.Errorf("can't estimate what a delivery costs, so this validator doesn't report it: %w", err)
 	}
-	out, err := read(l.ctx, l.hub.c, &feesABI, l.hub.Fees, nil, "reports", l.hub.Self)
+	out, err := read(l.ctx, l.hub.c, &feesABI, l.hub.Fees, nil, "reports", l.self(v))
 	if err != nil {
 		return err
 	}
@@ -248,7 +248,7 @@ func (l *feeLoop) claim(v *View, tokens map[uint32]TokenRow) error {
 	errs := []error{l.claimFor(l.operator, "this validator's", ids)}
 	now := time.Now()
 	order := rank(v.Active.Signers, "treasury "+now.UTC().Format(time.DateOnly))
-	if who, _ := turn(order, now.UTC().Truncate(24*time.Hour), now, claimTurn); who == l.hub.Self && treasury != l.operator {
+	if who, _ := turn(order, now.UTC().Truncate(24*time.Hour), now, claimTurn); who == l.self(v) && treasury != l.operator {
 		errs = append(errs, l.claimFor(treasury, "the treasury's", ids))
 	}
 	return errors.Join(errs...)

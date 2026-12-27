@@ -62,7 +62,7 @@ const Usage = `usage: steem-oracle-go bridge <command>
   new-key                          replace this validator's bridge key, for example after a leak
   clear-alarm                      let this oracle sign again after an alarm; what was wrong is remembered
 
-<token> is a symbol from the list (steem, sbd, sherpa) or <chain id>:<token address>.
+<token> is a symbol from the list (steem, sbd, sherpa, bnb.usdc) or <chain id>:<token address>.
 `
 
 // Command runs one operator command.
@@ -86,10 +86,18 @@ func Command(ctx context.Context, cfg Config, args []string, out io.Writer) erro
 		}
 		return nil
 	case "clear-alarm":
+		cfg, err := cfg.resolved(ctx)
+		if err != nil {
+			return err
+		}
 		was, err := ClearAlarm(cfg.StateDir, cfg.Hub)
 		if err == nil {
 			fmt.Fprintf(out, "The oracle signs again in a moment. It won't raise the alarm for these any more, only for something new:\n  %s\n", strings.Join(was, "\n  "))
 		}
+		return err
+	}
+	cfg, err := cfg.resolved(ctx)
+	if err != nil {
 		return err
 	}
 	h, err := OpenHub(ctx, cfg.NodeEVM, cfg.Hub, cfg.BridgeKey)
@@ -175,10 +183,16 @@ func Command(ctx context.Context, cfg Config, args []string, out io.Writer) erro
 		if err != nil {
 			return err
 		}
-		if slices.Contains(who, h.Self) {
+		keys := cliSigners(cfg, v)
+		if slices.Contains(who, keys[0].addr) {
 			fmt.Fprintln(out, "this validator had voted for it already; it's only counted again, with today's weights")
 		}
-		return SignAction(ctx, h, cfg.BridgeKey, v.Domain, n, a)
+		for _, s := range keys {
+			if err := SignAction(ctx, h, s.key, v.Domain, n, a); err != nil {
+				return err
+			}
+		}
+		return nil
 	}
 	kind, target, value, err := proposal(ctx, cfg, h, v, out, cmd, args)
 	if err != nil {
@@ -190,13 +204,27 @@ func Command(ctx context.Context, cfg Config, args []string, out io.Writer) erro
 			fmt.Fprintln(out, "the bridge key has no STEEM, so the operator address pays for this vote")
 		}
 	}
-	n, _, err := Vote(ctx, from, cfg.BridgeKey, v, kind, target, value)
+	keys := cliSigners(cfg, v)
+	n, a, err := Vote(ctx, from, keys[0].key, v, kind, target, value)
 	if err != nil {
 		return err
+	}
+	for _, s := range keys[1:] {
+		if err := SignAction(ctx, from, s.key, v.Domain, n, a); err != nil {
+			return err
+		}
 	}
 	fmt.Fprintf(out, "voted for action %d: %s\nOthers approve it with: bridge approve %d\n", n,
 		describe(ctx, h, Action{Kind: kind, Target: target, Value: value}), n)
 	return nil
+}
+
+// cliSigners are the keys a command signs with: at least the bridge key, whose refusal says what's wrong.
+func cliSigners(cfg Config, v *View) []signer {
+	if s := signersOf(cfg, v); len(s) > 0 {
+		return s
+	}
+	return []signer{signerOf(cfg.BridgeKey)}
 }
 
 func confirmed(in io.Reader, out io.Writer, question string) bool {
@@ -429,7 +457,7 @@ func warnLarger(ctx context.Context, h *Hub, v *View, out io.Writer, asset uint3
 	}
 	if n > 0 {
 		fmt.Fprintf(out, "WARNING: %d open transfer(s) are larger than this limit, %s %s together. They can't be delivered until the limit is raised again.\n",
-			n, UnitsOf(sum, t.Info.Decimals), plain(t.Info.Symbol))
+			n, UnitsOf(sum, t.Info.Decimals), t.Info.Label())
 	}
 	return nil
 }
@@ -469,7 +497,7 @@ func describe(ctx context.Context, h *Hub, a Action) string {
 	switch a.Kind {
 	case KindSetCap, KindSetDailyLimit, KindSetMinAmount:
 		if t, err := h.TokenInfo(ctx, targetAsset(a.Target)); err == nil && a.Value.Cmp(maxAmount) >= 0 {
-			return name + " " + plain(t.Symbol) + " none"
+			return name + " " + t.Label() + " none"
 		}
 		return name + " " + h.Amount(ctx, targetAsset(a.Target), a.Value)
 	case KindAddToken:
@@ -477,7 +505,7 @@ func describe(ctx context.Context, h *Hub, a Action) string {
 		if err != nil {
 			return name + " " + a.Target.Hex()
 		}
-		return fmt.Sprintf("%s %s (%s) %s:%s, %d decimals, cap %s, daily limit %s, minimum %s", name, plain(t.Symbol), plain(t.Name),
+		return fmt.Sprintf("%s %s (%s) %s:%s, %d decimals, cap %s, daily limit %s, minimum %s", name, t.Label(), plain(t.Name),
 			h.chainName(t.ChainId), t.Token, t.Decimals, LimitOf(t.Cap, t.Decimals), LimitOf(t.DailyLimit, t.Decimals), UnitsOf(t.MinAmount, t.Decimals))
 	case KindSetTokenOpen:
 		verb := "close-token "
@@ -488,7 +516,7 @@ func describe(ctx context.Context, h *Hub, a Action) string {
 		if err != nil {
 			return verb + a.Target.Hex()
 		}
-		return verb + plain(t.Symbol)
+		return verb + t.Label()
 	case KindAddMessenger, KindRemoveMessenger:
 		return name + " " + a.Target.Hex()
 	case KindUpgradeRemote, KindUpgradeLocal:
@@ -503,7 +531,7 @@ func describe(ctx context.Context, h *Hub, a Action) string {
 			v = feedName(common.BigToHash(a.Value))
 		}
 		if t, err := h.TokenInfo(ctx, targetAsset(a.Target)); err == nil {
-			return name + " " + plain(t.Symbol) + " " + v
+			return name + " " + t.Label() + " " + v
 		}
 		return name + " " + a.Target.Hex() + " " + v
 	case KindSetBridgeFee:
@@ -563,9 +591,14 @@ func status(ctx context.Context, cfg Config, h *Hub, out io.Writer) error {
 	fmt.Fprintf(out, "hub %s\ncustody %s\nminter %s on chain %d\n", h.Addr, h.Custody, v.Minter, h.RemoteChainID)
 	fmt.Fprintf(out, "started %t, paused %t, retired %t, transfers out %d, votes %d\n", v.started(), v.Paused, v.Retired, v.LastID, v.Actions)
 	if v.Paused && v.PauseNonce == 0 {
-		fmt.Fprintln(out, "  it hasn't been opened for transfers yet: that takes a vote (bridge unpause)")
+		if err := openingStatus(ctx, h, v, out); err != nil {
+			return err
+		}
 	}
 	fmt.Fprintf(out, "this bridge key %s has weight %d\n", h.Self, v.Active.weightOf(h.Self))
+	if me := crypto.PubkeyToAddress(cfg.OperatorKey.PublicKey); selfListed(v.Active, me) {
+		fmt.Fprintf(out, "this validator is listed under its operator address %s, with weight %d; its bridge key takes over with the next set\n", me, v.Active.weightOf(me))
+	}
 	st, err := openStore(cfg.StateDir, h.Addr)
 	if err != nil {
 		return err
@@ -653,7 +686,7 @@ func status(ctx context.Context, cfg Config, h *Hub, out io.Writer) error {
 		if t.Info.ChainId == h.RemoteChainID {
 			locked, minted = there, here
 		}
-		fmt.Fprintf(out, "  %-8s from %s: locked %s, minted %s%s\n", plain(t.Info.Symbol), h.chainName(t.Info.ChainId),
+		fmt.Fprintf(out, "  %-8s from %s: locked %s, minted %s%s\n", t.Info.Label(), h.chainName(t.Info.ChainId),
 			UnitsOf(locked, t.Info.Decimals), UnitsOf(minted, t.Info.Decimals), closed(t))
 	}
 	return nil
@@ -683,9 +716,9 @@ func feeStatus(ctx context.Context, cfg Config, h *Hub, tokens map[uint32]TokenR
 		if err != nil {
 			return err
 		}
-		least = append(least, UnitsOf(v, t.Info.Decimals)+" "+plain(t.Info.Symbol))
+		least = append(least, UnitsOf(v, t.Info.Decimals)+" "+t.Info.Label())
 		if v.Cmp(t.Info.MinAmount) == 0 {
-			unpriced = append(unpriced, plain(t.Info.Symbol))
+			unpriced = append(unpriced, t.Info.Label())
 		}
 	}
 	fmt.Fprintf(out, "  a transfer must be worth $%s: at least %s\n", Units(usd), strings.Join(least, ", "))
@@ -712,7 +745,7 @@ func feeStatus(ctx context.Context, cfg Config, h *Hub, tokens map[uint32]TokenR
 		var parts []string
 		for _, id := range ids {
 			if amounts[id].Sign() > 0 {
-				parts = append(parts, UnitsOf(amounts[id], tokens[id].Info.Decimals)+" "+plain(tokens[id].Info.Symbol))
+				parts = append(parts, UnitsOf(amounts[id], tokens[id].Info.Decimals)+" "+tokens[id].Info.Label())
 			}
 		}
 		if len(parts) == 0 {

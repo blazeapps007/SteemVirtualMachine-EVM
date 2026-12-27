@@ -36,6 +36,8 @@ type savedState struct {
 	Problems map[string]problem `json:"problems,omitempty"` // everything wrong during an alarm
 	Accepted map[string]problem `json:"accepted,omitempty"` // what the operator has looked at
 
+	Funded string `json:"funded,omitempty"` // the bridge key that got its first STEEM from the operator address
+
 	SpendDay   string `json:"spend_day,omitempty"`
 	Spent      string `json:"spent,omitempty"`       // on transfers
 	SpentOther string `json:"spent_other,omitempty"` // on validator sets and votes
@@ -236,6 +238,13 @@ func BridgeKey(configured, dir string) (*ecdsa.PrivateKey, bool, error) {
 		return k, false, err
 	}
 	return k, true, err
+}
+
+// funded reports whether a bridge key got its first STEEM already.
+func (st *store) funded(key common.Address) bool {
+	st.mu.Lock()
+	defer st.mu.Unlock()
+	return st.s.Funded == key.Hex()
 }
 
 func (st *store) alarm() string {

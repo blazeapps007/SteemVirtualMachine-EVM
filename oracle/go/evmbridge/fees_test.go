@@ -16,11 +16,11 @@ import (
 func TestDeliveryFee(t *testing.T) {
 	// 0.05 gwei, 5 validators, 20,000 STEEM per BNB
 	five := []uint16{2400, 2300, 2100, 1800, 1400} // four of them reach 7500
-	require.EqualValues(t, 294_800, gasOfDelivery(five))
-	require.EqualValues(t, 265_000+1_000+6_200, gasOfDelivery([]uint16{10_000}))
+	require.EqualValues(t, 329_800, gasOfDelivery(five))
+	require.EqualValues(t, 300_000+1_000+6_200, gasOfDelivery([]uint16{10_000}))
 	fee, err := deliveryFee(big.NewInt(50_000_000), 20_000, five)
 	require.NoError(t, err)
-	require.Equal(t, "0.373", Units(fee))
+	require.Equal(t, "0.418", Units(fee))
 	many := make([]uint16, 50)
 	for i := range many {
 		many[i] = 200
@@ -87,7 +87,7 @@ func TestFeeReport(t *testing.T) {
 	require.Equal(t, l.hub.Self, sender(t, f.sent[0]), "the bridge key reports")
 	in, err := feesABI.Methods["reportFee"].Inputs.Unpack(f.sent[0].Data()[4:])
 	require.NoError(t, err)
-	require.Equal(t, "0.345", Units(in[0].(*big.Int))) // 272,200 gas at 1 gwei
+	require.Equal(t, "0.389", Units(in[0].(*big.Int))) // 307,200 gas at 1 gwei
 
 	require.NoError(t, l.pass())
 	require.Len(t, f.sent, 1, "not again within ten minutes")

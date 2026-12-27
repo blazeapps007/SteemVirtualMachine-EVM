@@ -422,7 +422,7 @@ func TestReserveIsKept(t *testing.T) {
 	require.ErrorIs(t, r.hub.PayOut(ctx, addr(9), 1), errReserve)
 	require.ErrorIs(t, r.hub.Send(ctx, &feesABI, addr(8), "reportFee", big.NewInt(1)), errReserve)
 	require.Empty(t, f.sent)
-	require.NoError(t, r.signAction(ctx, 1, Action{Kind: KindPause, Value: new(big.Int)}))
+	require.NoError(t, SignAction(ctx, r.hub, r.cfg.BridgeKey, r.view.Domain, 1, Action{Kind: KindPause, Value: new(big.Int)}))
 	require.Len(t, f.sent, 1)
 	require.GreaterOrEqual(t, f.sent[0].Gas(), uint64(1_500_000), "L-21: the last signature also ends every raise")
 }

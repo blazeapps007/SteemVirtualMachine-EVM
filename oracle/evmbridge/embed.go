@@ -33,6 +33,10 @@ var (
 	// ProxyCode is the size and the SHA-256 of BridgeProxy's creation code.
 	//go:embed proxy.json
 	ProxyCode []byte
+	// Published has the bridge of each chain by its EVM chain ID: the hub that every oracle of this release uses, and
+	// the transactions that created its contracts. The deployment tool writes the entry.
+	//go:embed published.json
+	Published []byte
 	//go:embed vectors.json
 	Vectors []byte
 )

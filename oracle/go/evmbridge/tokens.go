@@ -53,10 +53,10 @@ func listTokens(ctx context.Context, h *Hub, out io.Writer) error {
 		d := t.Info.Decimals
 		here, there := plain(t.Info.Symbol), "w"+plain(t.Info.Symbol)
 		if t.Info.ChainId == h.RemoteChainID {
-			here, there = there, here
+			here, there = t.Info.Label(), plain(t.Info.Symbol)
 		}
 		fmt.Fprintf(out, "%d  %s  %d:%s%s\n   on SteemVM %-8s %s\n   on BNB     %-8s %s\n   cap %s, daily limit %s, minimum %s\n",
-			id, plain(t.Info.Symbol), t.Info.ChainId, t.Info.Token, closed(t), here, t.SvmToken, there, t.RemoteToken,
+			id, t.Info.Label(), t.Info.ChainId, t.Info.Token, closed(t), here, t.SvmToken, there, t.RemoteToken,
 			LimitOf(limitCap, d), LimitOf(limit, d), UnitsOf(t.MinAmount, d))
 		least, err := h.Minimum(ctx, id)
 		if err != nil {
@@ -75,8 +75,8 @@ func parseTokenID(s string) (uint64, common.Address, bool) {
 	return id, common.HexToAddress(addr), ok && err == nil && common.IsHexAddress(addr)
 }
 
-// findToken finds a listed token by symbol or <chain id>:<address>. Anyone can
-// give a token any symbol, so an ambiguous one is refused.
+// findToken finds a listed token by symbol (USDC or bnb.USDC) or <chain id>:<address>.
+// Anyone can give a token any symbol, so an ambiguous one is refused.
 func findToken(ctx context.Context, h *Hub, s string) (uint32, TokenRow, error) {
 	list, err := h.Listed(ctx)
 	if err != nil {
@@ -85,7 +85,7 @@ func findToken(ctx context.Context, h *Hub, s string) (uint32, TokenRow, error) 
 	chain, addr, exact := parseTokenID(s)
 	var found []uint32
 	for id, t := range list {
-		if (exact && t.Info.ChainId == chain && t.Info.Token == addr) || (!exact && strings.EqualFold(t.Info.Symbol, s)) {
+		if (exact && t.Info.ChainId == chain && t.Info.Token == addr) || (!exact && (strings.EqualFold(t.Info.Symbol, s) || strings.EqualFold(t.Info.Label(), s))) {
 			found = append(found, id)
 		}
 	}
@@ -165,7 +165,7 @@ func describeToken(ctx context.Context, cfg Config, h *Hub, args []string) (uint
 	}
 	for _, t := range list {
 		if t.Info.ChainId == chain && t.Info.Token == addr {
-			return 0, common.Hash{}, fmt.Errorf("%s is on the list already", plain(t.Info.Symbol))
+			return 0, common.Hash{}, fmt.Errorf("%s is on the list already", t.Info.Label())
 		}
 	}
 	t, err := inspectToken(ctx, cfg, h, chain, addr)

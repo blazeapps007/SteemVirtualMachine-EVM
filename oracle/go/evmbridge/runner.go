@@ -7,9 +7,11 @@ import (
 	"fmt"
 	"io"
 	"math/big"
+	"slices"
 	"sort"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	"github.com/ethereum/go-ethereum/common"
@@ -44,6 +46,13 @@ type Config struct {
 	Unpayable func(common.Address) bool
 	// In is where a command reads the operator's answer.
 	In io.Reader
+
+	// Published are the bridges this release knows, by SteemVM's EVM chain ID. They give the hub if none is set, and
+	// what to check before AutoOpen votes for a new bridge to start.
+	Published map[uint64]Deployment
+	AutoOpen  bool
+	// Optional means nobody asked for the bridge: it runs only where one is published.
+	Optional bool
 
 	Messenger        bool
 	MessengerMaxCost *big.Int // most BNB to spend per day on transfers, in wei; as much again on the rest
@@ -101,7 +110,10 @@ type Runner struct {
 	withdrawAt time.Time     // when all open transfers were last read
 	actionsAt  time.Time     // and all open votes
 	suspects   suspicions
-	agreedAt   time.Time // when two providers last said the same about BNB
+	agreedAt   time.Time   // when two providers last said the same about BNB
+	registered atomic.Bool // the bridge key belongs to the operator address on SteemVM
+	checked    bool        // every contract of a new bridge is what it should be
+	wasClosed  bool        // this oracle saw the bridge before it opened
 
 	messengerMu sync.Mutex
 	shared      messengerView
@@ -300,6 +312,7 @@ func (r *Runner) pass(ctx context.Context, remoteAt *time.Time) error {
 	}
 	step("registering the bridge key", r.ensureRegistered)
 	if !started {
+		r.logEvery("start", 10*time.Minute, "bridge idle", errors.New("the hub has no validator set yet"))
 		return nil
 	}
 	look()
@@ -308,9 +321,10 @@ func (r *Runner) pass(ctx context.Context, remoteAt *time.Time) error {
 		step("voting to pause", r.votePause)
 		return nil
 	}
+	step("opening the bridge", r.openBridge)
 	step("reading transfers", r.readWithdrawals)
 	step("signing a set update", r.signSet)
-	if !r.view.canSign(r.hub.Self) {
+	if len(r.signers(r.view)) == 0 {
 		r.logEvery("member", 10*time.Minute, "bridge idle", fmt.Errorf("bridge key %s isn't in the validator set yet; it joins with the next set update", r.hub.Self))
 		return nil
 	}
@@ -320,8 +334,11 @@ func (r *Runner) pass(ctx context.Context, remoteAt *time.Time) error {
 	}
 	duties := []duty{{"signing actions", r.signActions}, {"signing transfers", r.signWithdrawals}}
 	if looked {
-		duties = append(duties, duty{"confirming a set update", r.confirmSet}, duty{"confirming returns", r.confirmReturns},
-			duty{"confirming deliveries", r.confirmDeliveries}, duty{"confirming actions", r.confirmActions})
+		duties = append(duties, duty{"confirming a set update", r.confirmSet})
+		if r.self(r.view) != (common.Address{}) { // only the active set confirms the rest
+			duties = append(duties, duty{"confirming returns", r.confirmReturns}, duty{"confirming deliveries", r.confirmDeliveries},
+				duty{"confirming actions", r.confirmActions})
+		}
 	}
 	for _, d := range duties {
 		step(d.name, d.f)
@@ -339,14 +356,77 @@ func (r *Runner) pass(ctx context.Context, remoteAt *time.Time) error {
 	return nil
 }
 
-// voter is this validator in the active set: with its key, or with the one before it
-// until the new one is in the set. Nil if it has no weight there.
-func (r *Runner) voter(v *View) *Hub {
+// signer is a key a validator set may list this validator under.
+type signer struct {
+	key  *ecdsa.PrivateKey
+	addr common.Address
+}
+
+func signerOf(key *ecdsa.PrivateKey) signer {
+	return signer{key, crypto.PubkeyToAddress(key.PublicKey)}
+}
+
+// selfListed reports whether a set lists this validator under its operator address: the
+// first set does, because it's made before anybody has a bridge key.
+func selfListed(s SetData, operator common.Address) bool {
+	return operator != common.Address{} && s.signerOf(operator) == operator
+}
+
+// signersOf are this validator's keys whose signatures count: in the active set, which
+// comes first, or in the one after it, which BNB may hold already.
+func signersOf(cfg Config, v *View) []signer {
+	bridge, operator := signerOf(cfg.BridgeKey), signerOf(cfg.OperatorKey)
+	var out []signer
+	for _, s := range []SetData{v.Active, v.Pending} {
+		if s.weightOf(bridge.addr) > 0 && !slices.Contains(out, bridge) {
+			out = append(out, bridge)
+		}
+		if selfListed(s, operator.addr) && !slices.Contains(out, operator) {
+			out = append(out, operator)
+		}
+	}
+	return out
+}
+
+func (r *Runner) signers(v *View) []signer { return signersOf(r.cfg, v) }
+
+// signKey is what `done` remembers a signature by.
+func (r *Runner) signKey(what string, s signer) string {
+	if s.addr == r.hub.Self {
+		return what
+	}
+	return what + " as " + s.addr.Hex()
+}
+
+// self is the signer this validator is listed as in the active set, if its bridge key
+// may send transactions for it. Zero if not.
+func (r *Runner) self(v *View) common.Address {
 	switch {
 	case v.member(r.hub.Self):
-		return r.hub
+		return r.hub.Self
+	case r.registered.Load() && selfListed(v.Active, r.operator):
+		return r.operator
+	}
+	return common.Address{}
+}
+
+// voice is how this validator speaks in the active set.
+type voice struct {
+	hub    *Hub // sends for it
+	signer      // is listed there
+}
+
+// voter is this validator in the active set: with its key, or with the one before it
+// until the new one is in the set, or with the operator key while the set lists that
+// address. Nil if it has no weight there.
+func (r *Runner) voter(v *View) *voice {
+	switch {
+	case v.member(r.hub.Self):
+		return &voice{r.hub, signerOf(r.cfg.BridgeKey)}
 	case r.old != nil && v.member(r.old.Self):
-		return r.old
+		return &voice{r.old, signer{r.old.key, r.old.Self}}
+	case selfListed(v.Active, r.operator):
+		return &voice{r.hub, signerOf(r.cfg.OperatorKey)}
 	}
 	return nil
 }
@@ -357,6 +437,7 @@ func (r *Runner) ensureRegistered(ctx context.Context) error {
 	if err != nil {
 		return err
 	}
+	r.registered.Store(cur == r.hub.Self)
 	if cur == r.hub.Self {
 		return nil
 	}
@@ -367,9 +448,11 @@ func (r *Runner) ensureRegistered(ctx context.Context) error {
 	if err != nil {
 		return err
 	}
-	if bal.Sign() == 0 { // look every minute, not ever later: the bridge starts only once most have registered
-		r.retry["register"] = backoff{until: time.Now().Add(time.Minute)}
-		return fmt.Errorf("send about 1 STEEM to the bridge key %s: it pays the gas for reports", r.hub.Self)
+	if bal.Sign() == 0 {
+		if err := r.fundBridgeKey(ctx); err != nil { // look every minute, not ever later: a new bridge opens only once most have registered
+			r.retry["register"] = backoff{until: time.Now().Add(time.Minute)}
+			return err
+		}
 	}
 	nonce, err := setsRead[*big.Int](ctx, r.hub, "keyNonce", r.operator)
 	if err != nil {
@@ -383,7 +466,47 @@ func (r *Runner) ensureRegistered(ctx context.Context) error {
 		r.fail("register", 30*time.Second)
 		return err
 	}
+	r.registered.Store(true)
 	r.log.Info("bridge key registered", "operator", r.operator, "bridge_key", r.hub.Self)
+	return nil
+}
+
+var (
+	// firstGas is what a new bridge key gets from the operator address (1 STEEM): enough for thousands of reports.
+	firstGas = big.NewInt(1_000_000_000_000_000_000)
+	// firstGasLeaves stays on the operator address, for its price votes (0.2 STEEM).
+	firstGasLeaves = big.NewInt(200_000_000_000_000_000)
+)
+
+// fundBridgeKey sends a new bridge key its first STEEM, once for each key. Never again:
+// whoever steals the key could otherwise empty the operator address through it.
+func (r *Runner) fundBridgeKey(ctx context.Context) error {
+	ask := func(why string) error {
+		return fmt.Errorf("send about 1 STEEM to the bridge key %s, which pays the gas for reports: %s", r.hub.Self, why)
+	}
+	if r.store.funded(r.hub.Self) {
+		return ask("it got its first STEEM already")
+	}
+	have, err := r.hub.c.BalanceAt(ctx, r.operator, nil)
+	if err != nil {
+		return err
+	}
+	if have.Cmp(new(big.Int).Add(firstGas, firstGasLeaves)) < 0 {
+		return ask(fmt.Sprintf("the operator address %s has only %s", r.operator, Units(have)))
+	}
+	// Written down first. If the transaction gets lost, the operator is asked; it's never sent twice.
+	if err := r.store.update(func(s *savedState) { s.Funded = r.hub.Self.Hex() }); err != nil {
+		return err
+	}
+	err = r.hub.submit(ctx, r.cfg.OperatorKey, 0, 100_000, r.hub.Self, firstGas, "funding the bridge key", nil)
+	if err != nil {
+		var onChain *OnChainError
+		if !errors.As(err, &onChain) && !errors.Is(err, errNotMined) && !errors.Is(err, errNoResult) && ctx.Err() == nil { // it never went out
+			err = errors.Join(err, r.store.update(func(s *savedState) { s.Funded = "" }))
+		}
+		return err
+	}
+	r.log.Info("bridge: sent the new bridge key its first STEEM, for gas", "from", r.operator, "bridge_key", r.hub.Self, "steem", Units(firstGas))
 	return nil
 }
 
@@ -455,24 +578,27 @@ func (r *Runner) signWithdrawals(ctx context.Context) error {
 		ids, sigs, keys = nil, nil, nil
 		return err
 	}
+	signers := r.signers(r.view)
 	for _, id := range sortedKeys(r.openWithdraw) {
 		w := r.openWithdraw[id]
-		// The contract address is part of the key, because it's part of the signature.
-		key := fmt.Sprintf("sign %s %d", r.view.Minter, id)
-		if !r.todo(key) {
-			continue
-		}
-		sig, err := SignDigest(r.cfg.BridgeKey, Digest(r.view.Domain, HashDeliver(bigU(id), w.Asset, w.To, w.Amount)))
-		if err != nil {
-			return err
-		}
-		ids, sigs, keys = append(ids, bigU(id)), append(sigs, sig), append(keys, key)
-		if len(ids) == batchSize {
-			if err := flush(); err != nil {
+		for _, s := range signers {
+			// The contract address is part of the key, because it's part of the signature.
+			key := r.signKey(fmt.Sprintf("sign %s %d", r.view.Minter, id), s)
+			if !r.todo(key) {
+				continue
+			}
+			sig, err := SignDigest(s.key, Digest(r.view.Domain, HashDeliver(bigU(id), w.Asset, w.To, w.Amount)))
+			if err != nil {
 				return err
 			}
-			if batches++; batches == maxBatches {
-				return nil // the other duties need their turn
+			ids, sigs, keys = append(ids, bigU(id)), append(sigs, sig), append(keys, key)
+			if len(ids) == batchSize {
+				if err := flush(); err != nil {
+					return err
+				}
+				if batches++; batches == maxBatches {
+					return nil // the other duties need their turn
+				}
 			}
 		}
 	}
@@ -499,7 +625,7 @@ func (r *Runner) signSet(ctx context.Context) error {
 	if err != nil {
 		return err
 	}
-	return r.report(key, h.Send(ctx, &hubABI, r.hub.Addr, "signSet", [32]byte(v.PendingHash), sig),
+	return r.report(key, h.hub.Send(ctx, &hubABI, r.hub.Addr, "signSet", [32]byte(v.PendingHash), sig),
 		"bridge: signed a validator-set update", "set", numberOf(v.Pending.Nonce))
 }
 
@@ -608,8 +734,12 @@ func unix(t uint64) time.Time { return time.Unix(int64(t), 0) } //nolint:gosec /
 func (r *Runner) signActions(ctx context.Context) error {
 	for _, n := range sortedKeys(r.openActions) {
 		a := r.openActions[n]
-		key := fmt.Sprintf("action %s %d", r.view.Minter, n)
-		if a.Carried || (a.Kind != KindAddMessenger && a.Kind != KindRemoveMessenger) || !r.todo(key) {
+		key := pauseKey(r.view, n)
+		if a.Carried || (a.Kind != KindAddMessenger && a.Kind != KindRemoveMessenger) || !r.ready(key) {
+			continue
+		}
+		todo := r.unsigned(key)
+		if len(todo) == 0 {
 			continue
 		}
 		if a.PassedAt != 0 && time.Since(unix(a.PassedAt)) < selfCarryAfter {
@@ -620,11 +750,25 @@ func (r *Runner) signActions(ctx context.Context) error {
 			r.logEvery(key, 10*time.Minute, fmt.Sprintf("bridge: not approving action %d (%s %s) yet", n, KindName(a.Kind), a.Target), err)
 			continue
 		}
-		if err := r.report(key, r.signAction(ctx, n, a), "bridge: approved", "action", n, "kind", KindName(a.Kind), "messenger", a.Target); err != nil {
-			return err
+		for _, s := range todo {
+			if err := r.report(r.signKey(key, s), SignAction(ctx, r.hub, s.key, r.view.Domain, n, a), "bridge: approved",
+				"action", n, "kind", KindName(a.Kind), "messenger", a.Target); err != nil {
+				return err
+			}
 		}
 	}
 	return nil
+}
+
+// unsigned are this validator's signers that haven't signed something yet.
+func (r *Runner) unsigned(key string) []signer {
+	var out []signer
+	for _, s := range r.signers(r.view) {
+		if r.todo(r.signKey(key, s)) {
+			out = append(out, s)
+		}
+	}
+	return out
 }
 
 func (r *Runner) checkMessengerAction(ctx context.Context, n uint64, a Action) error {
@@ -658,10 +802,6 @@ func (r *Runner) checkMessengerAction(ctx context.Context, n uint64, a Action) e
 		return fmt.Errorf("it holds %s, needs %s", Units(have), Units(need))
 	}
 	return nil
-}
-
-func (r *Runner) signAction(ctx context.Context, n uint64, a Action) error {
-	return SignAction(ctx, r.hub, r.cfg.BridgeKey, r.view.Domain, n, a)
 }
 
 // SignAction signs a proposed action and stores the signature, which is also
@@ -869,11 +1009,11 @@ func (r *Runner) checkHealth(ctx context.Context, t *track, a *agreed) error {
 			}
 		}
 		if over >= 2 {
-			problems[fmt.Sprintf("supply %d", id)] = problem{fmt.Sprintf("more %s was minted than is locked: %s on SteemVM, %s on BNB", plain(row.Info.Symbol),
+			problems[fmt.Sprintf("supply %d", id)] = problem{fmt.Sprintf("more %s was minted than is locked: %s on SteemVM, %s on BNB", row.Info.Label(),
 				UnitsOf(here, row.Info.Decimals), UnitsOf(there, row.Info.Decimals)), missing}
 		}
 		if wrong >= 2 {
-			problems[fmt.Sprintf("contract %d %s", id, other)] = problem{Why: fmt.Sprintf("BNB uses another contract for %s than SteemVM's list: %s", plain(row.Info.Symbol), other)}
+			problems[fmt.Sprintf("contract %d %s", id, other)] = problem{Why: fmt.Sprintf("BNB uses another contract for %s than SteemVM's list: %s", row.Info.Label(), other)}
 		}
 	}
 	if b := a.view(); b != nil {
@@ -979,33 +1119,53 @@ func (r *Runner) votePause(ctx context.Context) error {
 	if !r.ready("pause") {
 		return nil
 	}
-	n, a, signed := pauseVote(r.view, r.openActions, time.Now(), func(n uint64) bool { return r.done[pauseKey(r.view, n)] == r.view.ActiveHash })
+	// With every key that counts: BNB may hold the active set, or the next one already.
+	with := []signer{h.signer}
+	for _, s := range r.signers(r.view) {
+		if s != h.signer {
+			with = append(with, s)
+		}
+	}
+	has := func(n uint64, s signer) bool {
+		return r.done[r.signKey(pauseKey(r.view, n), s)] == r.view.ActiveHash
+	}
+	n, a, signed := pauseVote(r.view, r.openActions, time.Now(), func(n uint64) bool {
+		return !slices.ContainsFunc(with, func(s signer) bool { return !has(n, s) })
+	})
 	// One that passed is signed too until it's on BNB: that chain may still hold a set in
 	// which the signatures so far weigh too little.
 	wanted := pauseWanted(r.view, b, strange, r.openActions, time.Now())
 	if signed || (n == 0 && !wanted) || (a.PassedAt == 0 && !wanted) {
 		return nil
 	}
-	from := h.payer(ctx, r.cfg.OperatorKey)
-	if from != h {
+	from := h.hub.payer(ctx, r.cfg.OperatorKey)
+	if from != h.hub {
 		r.logEvery("payer", 10*time.Minute, "bridge: the operator address pays for this validator's pause vote", errors.New("the bridge key has no STEEM"))
 	}
-	var err error
-	if n != 0 {
-		if err = SignAction(ctx, from, h.key, r.view.Domain, n, a); isRevert(err, "Expired") {
-			r.mark(pauseKey(r.view, n)) // it no longer counts
-			return nil
-		}
-	} else {
-		n, _, err = Vote(ctx, from, h.key, r.view, KindPause, common.Address{}, new(big.Int))
-	}
-	if err != nil && !isRevert(err, "AlreadyDone") {
+	later := func(err error) error {
 		r.retry["pause"] = backoff{until: time.Now().Add(3 * time.Second)}
 		return err
 	}
-	r.mark(pauseKey(r.view, n))
-	if err == nil {
+	if n == 0 {
+		var err error
+		if n, a, err = Vote(ctx, from, h.key, r.view, KindPause, common.Address{}, new(big.Int)); err != nil && !isRevert(err, "AlreadyDone") {
+			return later(err)
+		}
+		r.mark(r.signKey(pauseKey(r.view, n), h.signer))
 		r.log.Info("bridge: voted to pause", "action", n)
+	}
+	for _, s := range with {
+		if has(n, s) {
+			continue
+		}
+		err := SignAction(ctx, from, s.key, r.view.Domain, n, a)
+		if err != nil && !isRevert(err, "AlreadyDone", "Expired") { // expired: it no longer counts
+			return later(err)
+		}
+		r.mark(r.signKey(pauseKey(r.view, n), s))
+		if err == nil {
+			r.log.Info("bridge: voted to pause", "action", n)
+		}
 	}
 	return nil
 }
@@ -1165,7 +1325,7 @@ func (r *Runner) checkAdded(ctx context.Context, asset uint32, states []*remoteS
 		}
 	}
 	if same < 2 {
-		return fmt.Errorf("%s (token %d) should be at %s on BNB, but %d of %d providers show that", plain(info.Symbol), asset, want, same, len(states))
+		return fmt.Errorf("%s (token %d) should be at %s on BNB, but %d of %d providers show that", info.Label(), asset, want, same, len(states))
 	}
 	return nil
 }
@@ -1337,8 +1497,14 @@ func ParseUnitsOf(s string, decimals uint8) (*big.Int, error) {
 
 // RunForever starts the bridge and keeps trying while the node isn't ready yet.
 func RunForever(ctx context.Context, cfg Config, log Logger) {
+	var said string
+	var saidAt time.Time
 	for {
 		err := guarded(func() error {
+			cfg, err := cfg.resolved(ctx)
+			if err != nil {
+				return err
+			}
 			r, err := New(ctx, cfg, log)
 			if err != nil {
 				return err
@@ -1348,7 +1514,13 @@ func RunForever(ctx context.Context, cfg Config, log Logger) {
 		if ctx.Err() != nil {
 			return
 		}
-		log.Error("bridge not running, trying again", "err", err)
+		if errors.Is(err, errNoBridge) && cfg.Optional {
+			return // nobody asked for one
+		}
+		if err != nil && (err.Error() != said || time.Since(saidAt) > 5*time.Minute) {
+			said, saidAt = err.Error(), time.Now()
+			log.Error("bridge not running, trying again", "err", err)
+		}
 		if !sleep(ctx, 15*time.Second) {
 			return
 		}

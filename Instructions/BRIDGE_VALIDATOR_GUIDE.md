@@ -1,23 +1,21 @@
 # Validator Guide: the Bridge to BNB Chain
 
-This guide is for SteemVM validators. It covers updating your oracle to `v0.0.9a`, switching the bridge on, opening it
-together, and what to do when something goes wrong.
+This guide is for SteemVM validators. It covers joining the bridge, which takes one command, and what to do when something goes wrong.
 
-> **The bridge isn't on mainnet yet.** There is no official hub address so far. You can do [step 1](#1-update-your-oracle)
-> now: the bridge stays off, and everything else works as before. Do the other steps once the address is announced.
+> **The bridge isn't on mainnet yet.** The contracts are deployed first, and their addresses become part of the oracle release. If you installed
+> `v0.0.9a` before that, run the command in [step 1](#1-update-your-oracle) again once the release is announced.
 
 **In short**
 
-| When | What you do | You need |
+| Step | What you do | You need |
 |---|---|---|
-| Now | Update the oracle to `v0.0.9a` | Nothing extra |
-| When the hub address is announced | Switch the bridge on and fund your bridge key | About 1 STEEM |
-| When the contracts are deployed | Check them, then vote to open the bridge | The published `deploy.json` |
+| 1 | Update the oracle to `v0.0.9a` | At least 1.2 STEEM at your operator address |
+| 2 | Nothing: your oracle checks the contracts and votes to open the bridge | |
 | If you like | Become a messenger, who carries transfers to BNB for a fee | At least 0.005 BNB |
 
 - **Only the oracle changes.** This isn't a chain upgrade: you don't reset or re-sync your node.
-- **Only the Go oracle has the bridge.** If you run Python or JS, [switch to Go](#if-you-run-the-python-or-js-oracle) before step 2.
-- **The bridge starts only when validators with 90% of the stake have joined.** After that, transfers need 75% online. So every validator should join before the start: with only the largest seven, one large validator offline would stop transfers.
+- **Only the Go oracle has the bridge.** If you run Python or JS, [switch to Go](#if-you-run-the-python-or-js-oracle).
+- **Every validator should join.** Transfers need 75% of the stake online. With only the largest seven, one large validator offline would stop them.
 
 ## 1. Update your oracle
 
@@ -27,15 +25,15 @@ From the repository root:
 ./update.sh release/v0.0.9a
 ```
 
-This switches your checkout to the release and moves your oracle to the new image. Your `oracle/.env` stays as it is.
-Check the version:
+This switches your checkout to the release and moves your oracle to the new image. Your `oracle/.env` stays as it is, and there is nothing to add to it.
+Check the result:
 
 ```sh
-docker exec steemvm-oracle-go steem-oracle-go version     # prints v0.0.9a
-docker compose logs --tail 20 oracle-go
+docker compose logs --tail 100 oracle-go | grep -i bridge
 ```
 
-The log should show `oracle key loaded … version=v0.0.9a` and no repeated errors. You're done for now.
+The log should show `bridge started` and, within a minute, `bridge key registered`. If it shows nothing about the bridge, your image is from before the
+deployment: run the command again.
 
 ### If you run the Python or JS oracle
 
@@ -47,92 +45,45 @@ docker compose --profile go up -d --no-deps oracle-go
 docker compose logs -f oracle-go
 ```
 
-## 2. Switch the bridge on
+## 2. What your oracle does by itself
 
-Wait for the official hub address, and take it only from the official announcement or this repository.
+1. **It makes a bridge key.** The bridge signs with its own key, never with your validator key. The key is kept in the oracle's data volume.
+2. **It sends that key 1 STEEM** from your operator address, once, to pay for its reports. They cost well under 0.001 STEEM each. If your address holds less than
+   1.2 STEEM, the log asks you to send some.
+3. **It checks the contracts:** that each one was created by the published transaction, that its code is part of this release, and that no one but the validators can change it.
+4. **It votes to open the bridge**, but only if every check passes. If one fails, the log says `NOT VOTING TO OPEN IT` and why. It tries again later.
 
-1. **Add these lines to `oracle/.env`:**
+**The bridge opens by itself** as soon as validators with 90% of the stake have voted. From 48 hours after the deployment, 75% is enough. The log then says
+`THE BRIDGE IS OPEN`. If you join later, your oracle simply takes part from then on.
 
-   ```sh
-   ORACLE_BRIDGE_ENABLED=true
-   ORACLE_BRIDGE_HUB=0x...        # the official hub address
-   ```
+Your oracle does this only for the first opening. After a pause, the bridge opens again only when operators vote for it by hand.
 
-2. **Restart the oracle:**
+**Look at the result:**
 
-   ```sh
-   docker compose --profile go up -d --no-deps oracle-go
-   ```
+```sh
+docker exec steemvm-oracle-go steem-oracle-go bridge status
+```
 
-3. **Get your bridge key's address.** The bridge signs with its own key, never with your validator key. The oracle makes it at
-   the first start and keeps it in its data volume.
+Before the opening it shows how much has voted. After it, for each token, what is `locked` and what is `minted`. Those two should match. They can differ for a moment
+while a transfer is on its way.
 
-   ```sh
-   docker exec steemvm-oracle-go steem-oracle-go bridge address
-   ```
+**In the first day or so you're listed under your operator address,** and `bridge status` says that your bridge key has weight 0. That's normal: your bridge key takes
+over with the first validator update.
 
-   ```
-   operator   0x… = steem1…
-   bridge key 0x… = steem1…
-   ```
+### If you want to decide yourself
 
-4. **Send about 1 STEEM to the bridge key.** It pays the gas for reports, which cost well under 0.001 STEEM each. Send it from MetaMask to
-   the `0x` address, or from your node to the `steem1` address. Replace `<your key name>` and `<bridge key>`:
+Everything here is optional, in `oracle/.env`. Restart the oracle afterwards: `docker compose --profile go up -d --no-deps oracle-go`.
 
-   ```sh
-   docker exec -it steemvm-node /root/go/bin/steemvmd tx bank send <your key name> <bridge key: steem1…> \
-     1000000000000000000asteem --keyring-backend test --home /root/.steemvm --chain-id SteemVM-Manaslu-81630 \
-     --gas auto --gas-adjustment 1.5 --gas-prices 1000000000asteem
-   ```
-
-5. **Check that it worked.** Within a minute the log shows `bridge key registered`:
-
-   ```sh
-   docker compose logs --tail 50 oracle-go | grep -i bridge
-   ```
-
-**Is there anything else to install?** No. The BNB data providers come from the hub contract, so you need no BNB node and no API key.
+| Setting | What it does |
+|---|---|
+| `ORACLE_BRIDGE_AUTO_OPEN=false` | Your oracle takes part but doesn't vote for the opening. Check with `bridge verify-deployment`, then vote with `bridge unpause` |
+| `ORACLE_BRIDGE_ENABLED=false` | Your oracle takes no part in the bridge |
 
 **If your node runs without Docker:** set `enable = true` under `[json-rpc]` in `app.toml`, with `address = "127.0.0.1:8545"` if the oracle
 runs on the same machine, and restart the node. Then add `ORACLE_NODE_EVM_RPC=http://127.0.0.1:8545` to the oracle's settings. The Docker setup does all this
 by itself. Always use **your own** node here, never a public one: your oracle signs what this node says.
 
-## 3. Check the contracts and open the bridge
-
-Once validators with 90% of the stake have registered, one of them runs `bridge start`. Then the BNB side is deployed, and a file is published,
-`deploy.json`, with the transactions that created the contracts. **The bridge is still paused at this point, and it opens only by your vote.**
-
-1. **Check the contracts yourself:**
-
-   ```sh
-   docker cp deploy.json steemvm-oracle-go:/tmp/deploy.json
-   docker exec steemvm-oracle-go steem-oracle-go bridge verify-deployment /tmp/deploy.json
-   ```
-
-   Every contract must say `ok`, and the last line must say that only the validators can replace the code. Compare the settings it prints
-   with the announcement. If your node started from a snapshot after the deployment, it doesn't have the old transactions. Add
-   `--node https://evm.steemvmscan.com` in that case.
-
-   **If any line says `WRONG`, don't vote.** Tell the other validators.
-
-2. **Vote to open it:**
-
-   ```sh
-   docker exec steemvm-oracle-go steem-oracle-go bridge unpause
-   ```
-
-   With 90% of the weight the bridge opens at once, with 75% after 48 hours. Your vote tells everyone that you did the check.
-
-3. **Look at the result:**
-
-   ```sh
-   docker exec steemvm-oracle-go steem-oracle-go bridge status
-   ```
-
-   It shows your weight, all validators and messengers, the fees, and for each token what is `locked` and what is `minted`. Those two should match. They can differ
-   for a moment while a transfer is on its way.
-
-## 4. Optional: become a messenger
+## 3. Optional: become a messenger
 
 Validators see transfers **from** BNB by themselves. Transfers **to** BNB must be carried there, and messengers do that.
 
@@ -143,7 +94,7 @@ Validators see transfers **from** BNB by themselves. Transfers **to** BNB must b
 
 1. Send BNB (on BNB Chain) to your validator's **own** `0x` address, the `operator` line of `bridge address`. You need at least 0.005 BNB to be listed. With
    0.02 BNB you won't fall below that right away.
-2. Add this to `oracle/.env`, then restart the oracle as in step 2:
+2. Add this to `oracle/.env`, then restart the oracle (`docker compose --profile go up -d --no-deps oracle-go`):
 
    ```sh
    ORACLE_MESSENGER_ENABLED=true
@@ -185,7 +136,7 @@ alias bridge='docker exec -it steemvm-oracle-go steem-oracle-go bridge'
 | Most other things, like a new token or a lower limit | 75%, with no wait |
 
 - **Your oracle never votes on settings or new code by itself.** Read what `bridge approve` shows before you type `yes`. By itself it only signs
-  transfers, new validator lists and messengers, and it votes to pause when something is wrong.
+  transfers, new validator lists and messengers, votes for the first opening, and votes to pause when something is wrong.
 - **For an upgrade,** update your oracle first. It refuses to vote for code that isn't part of its own release.
 - **Your share of the bridge fee** goes to your operator address automatically. To use another one, set `ORACLE_BRIDGE_PAYEE=0x...`.
 
@@ -194,11 +145,12 @@ alias bridge='docker exec -it steemvm-oracle-go steem-oracle-go bridge'
 | Message | Meaning | What to do |
 |---|---|---|
 | `bridge started` | The bridge part runs | Nothing |
-| `send about 1 STEEM to the bridge key` | It has no STEEM for gas | Fund it (step 2) |
-| `bridge idle … isn't in the validator set yet` | You joined after the start | Wait: you're in after the next validator update, at most once a day plus about 6 hours |
+| `send about 1 STEEM to the bridge key` | It has no STEEM for gas, and your operator address has too little to send it some | Send about 1 STEEM to the bridge key: `bridge address` shows it |
+| `NOT VOTING TO OPEN IT` | A check of the contracts failed. Your oracle tries again later | If it stays, tell the other validators, and don't vote by hand |
+| `waiting for the other validators to vote` | Your vote counts. It shows how much has voted | Nothing |
+| `bridge idle … isn't in the validator set yet` | You became a validator after the start | Wait: you're in after the next validator update, at most once a day plus about 6 hours |
 | `THE BRIDGE ISN'T RUNNING` | A setting is wrong. Price votes and Steem duties go on | Fix what the message names, then restart |
 | `skipping an RPC provider for now` | One BNB data provider failed | Nothing. The oracle asks others |
-| `no contract at …`, before the BNB contracts are deployed | The oracle looks for contracts that don't exist yet. `this oracle can't tell what happens on BNB` and an error at the end of `bridge status` belong to it | Nothing. It ends with the deployment |
 | `this oracle can't tell what happens on BNB` | No two providers agree | Check your server's internet connection. If it lasts, add providers of your own with `ORACLE_EVM_RPCS_56` |
 | `address already reserved`, once | You sent a transaction from your validator's address, for example with MetaMask, just when the oracle sent a price vote | Nothing. The oracle sends the vote again after some seconds |
 | `this validator's node is … behind` | Your node isn't in sync, or the clock is wrong | Fix the node or the clock |

@@ -158,7 +158,7 @@ func (l *messengerLoop) pass() error {
 		return err
 	}
 	var errs []error
-	if l.v.member(l.hub.Self) && !alarmed {
+	if l.self(l.v) != (common.Address{}) && !alarmed {
 		errs = append(errs, l.membership(s.actions), l.dropUnbonded(), l.applyVotes(s))
 	}
 	if !alarmed || l.v.Paused { // that's how stolen keys get replaced
@@ -272,7 +272,7 @@ func (l *messengerLoop) postpone(key string, first time.Duration) {
 // don't all pay for the same thing.
 func (l *messengerLoop) myTurn(key string, since time.Time) bool {
 	who, left := turn(rank(l.v.Active.Signers, key), since, time.Now(), l.cfg.Turn)
-	return who == l.hub.Self && left > l.cfg.Turn/3
+	return who == l.self(l.v) && left > l.cfg.Turn/3
 }
 
 func (l *messengerLoop) dropUnbonded() error {
@@ -347,10 +347,10 @@ func (l *messengerLoop) startSetUpdate(s messengerView) error {
 	if l.setSince.After(from) {
 		from = l.setSince
 	}
-	if who, left := turn(rank(l.v.Active.Signers, fmt.Sprintf("start set %d", numberOf(l.v.Active.Nonce)+1)), from, time.Now(), l.cfg.Turn); who != h.Self || left <= l.cfg.Turn/3 {
+	if who, left := turn(rank(l.v.Active.Signers, fmt.Sprintf("start set %d", numberOf(l.v.Active.Nonce)+1)), from, time.Now(), l.cfg.Turn); who != h.addr || left <= l.cfg.Turn/3 {
 		return nil
 	}
-	if err := h.Send(l.ctx, &hubABI, h.Addr, "startSetUpdate"); err != nil {
+	if err := h.hub.Send(l.ctx, &hubABI, h.hub.Addr, "startSetUpdate"); err != nil {
 		l.postpone("start set", 30*time.Second)
 		if isRevert(err, "TooEarly", "NoChange") {
 			return nil // somebody else just did it
@@ -830,7 +830,8 @@ func (l *messengerLoop) applyUpgradeJob(s messengerView) (*job, error) {
 func (l *messengerLoop) pauseJob(n uint64, a Action, me MessengerInfo) *job {
 	j := l.actionJob(n, a, false)
 	if me.Status != messengerListed {
-		if !l.v.canSign(l.hub.Self) {
+		who := l.signers(l.v)
+		if len(who) == 0 {
 			return nil
 		}
 		others := 0
@@ -840,7 +841,7 @@ func (l *messengerLoop) pauseJob(n uint64, a Action, me MessengerInfo) *job {
 			}
 		}
 		if others > 0 {
-			place := min(indexOf(rank(l.v.Active.Signers, j.key), l.hub.Self), 3)
+			place := min(indexOf(rank(l.v.Active.Signers, j.key), who[0].addr), 3)
 			j.since = j.since.Add(l.cfg.Turn * time.Duration(1+place))
 		}
 	}
@@ -1208,6 +1209,9 @@ func (l *messengerLoop) sendJob(me MessengerInfo, j job, data []byte, wait time.
 		if !j.urgent || !isRevert(err, "OnlyMessenger") {
 			return mined, err
 		}
+	}
+	if selfListed(l.set, l.operator) { // BNB still knows this validator by its operator address
+		return l.sendRemote(x, wait)
 	}
 	if l.set.weightOf(l.hub.Self) == 0 {
 		return false, errors.New("this validator's bridge key isn't in the set BNB holds")

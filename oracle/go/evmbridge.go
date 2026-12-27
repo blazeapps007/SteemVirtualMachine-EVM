@@ -25,8 +25,9 @@ import (
 
 // Bridge to BNB Chain (docs/evm-bridge/SPEC.md, oracle/PROTOCOL.md):
 //
-//	ORACLE_BRIDGE_ENABLED           "true" to run it (default false)
-//	ORACLE_BRIDGE_HUB               the SvmBridgeHub address on SteemVM
+//	ORACLE_BRIDGE_ENABLED           default: runs where this release knows a bridge; "false" switches it off
+//	ORACLE_BRIDGE_HUB               another SvmBridgeHub address than the one this release knows, for test networks
+//	ORACLE_BRIDGE_AUTO_OPEN         "false" to not check a new bridge and vote to open it by itself (default true)
 //	ORACLE_BRIDGE_KEY               its own private key; made and kept in the state dir if empty
 //	ORACLE_BRIDGE_KEY_OLD           the one before it, if you replaced ORACLE_BRIDGE_KEY: signs until the new one counts
 //	ORACLE_NODE_EVM_RPC             the validator's own node, EVM JSON-RPC (default http://steemvm:8545)
@@ -40,11 +41,19 @@ func bridgeConfig(stateDir string, prices relayer.ExternalPriceClient) (evmbridg
 	cfg := evmbridge.Config{
 		NodeEVM: envOr("ORACLE_NODE_EVM_RPC", "http://steemvm:8545"), StateDir: stateDir,
 	}
-	hub := strings.TrimSpace(os.Getenv("ORACLE_BRIDGE_HUB"))
-	if !common.IsHexAddress(hub) {
-		return cfg, errors.New("ORACLE_BRIDGE_HUB must be the hub contract's 0x address")
+	var err error
+	if cfg.Published, err = evmbridge.PublishedBridges(); err != nil {
+		return cfg, err
 	}
-	cfg.Hub = common.HexToAddress(hub)
+	if cfg.AutoOpen, err = envBool("ORACLE_BRIDGE_AUTO_OPEN", true); err != nil {
+		return cfg, err
+	}
+	if hub := strings.TrimSpace(os.Getenv("ORACLE_BRIDGE_HUB")); hub != "" {
+		if !common.IsHexAddress(hub) {
+			return cfg, errors.New("ORACLE_BRIDGE_HUB must be the hub contract's 0x address, or empty for the official one")
+		}
+		cfg.Hub = common.HexToAddress(hub)
+	}
 
 	// The operator key registers the bridge key and is this validator's address as
 	// a messenger on BNB.
@@ -148,17 +157,23 @@ func coinPrice(prices relayer.ExternalPriceClient) func() (float64, error) {
 	}
 }
 
-// startBridge runs the bridge beside the Steem relayer when ORACLE_BRIDGE_ENABLED is
-// true. Nothing that's wrong with it, a setting or a damaged file, may stop the price
+// startBridge runs the bridge beside the Steem relayer, unless ORACLE_BRIDGE_ENABLED is
+// false or this release knows no bridge. Nothing that's wrong with it, a setting or a damaged file, may stop the price
 // votes and attestations: it's logged again and again instead.
 func startBridge(ctx context.Context, logger log.Logger, stateDir string, prices relayer.ExternalPriceClient) {
-	enabled, err := envBool("ORACLE_BRIDGE_ENABLED", false)
+	known, err := evmbridge.PublishedBridges()
+	asked := strings.TrimSpace(os.Getenv("ORACLE_BRIDGE_ENABLED")) != ""
+	enabled := false
+	if err == nil {
+		enabled, err = envBool("ORACLE_BRIDGE_ENABLED", len(known) > 0)
+	}
 	if err == nil && !enabled {
 		return
 	}
 	var cfg evmbridge.Config
 	if err == nil {
 		cfg, err = bridgeConfig(stateDir, prices)
+		cfg.Optional = !asked
 	}
 	logger = logger.With("module", "evm-bridge")
 	if err == nil {
